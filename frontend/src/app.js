@@ -252,7 +252,7 @@ async function listFilteredLegislators(filters, signal) {
 
 function districtKeyword(districts) {
   if (districts.length !== 1 || !isPartialToken(districts[0])) return "";
-  const text = tokenText(districts[0]);
+  const text = tokenText(districts[0]).replace(/(\d)区$/, "$1");
   return text.length <= 50 && /^[\p{L}\p{N}ー]+$/u.test(text) ? text : "";
 }
 
@@ -1076,7 +1076,7 @@ function searchFilterControls(prefix, filters = {}) {
         ${proportionalSegmented(filters.proportional || "all")}
       </fieldset>
       ${suggestionGroup(prefix, "party", "政党", filters.parties, "例：自民、立憲")}
-      ${suggestionGroup(prefix, "district", "選挙区", filters.districts, "例：東京、岡山1区")}
+      ${suggestionGroup(prefix, "district", "選挙区", filters.districts, "例：東京、岡山1")}
       ${rangeGroup(`${prefix}-age`, "年齢", filters.ageMin, filters.ageMax, "歳")}
       ${rangeGroup(`${prefix}-election`, "当選回数", filters.electionMin, filters.electionMax, "回")}
       ${rangeGroup(`${prefix}-question`, "国会審議における近年の質疑回数", filters.questionMin, filters.questionMax, "回")}
@@ -1123,6 +1123,11 @@ function tokenLabel(value) {
 
 function normalizeText(value) {
   return String(value || "").normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+}
+
+// 登録名は「岡山1」のように「区」が付かないため、「岡山1区」と入力しても一致するようにそろえる。
+function normalizeDistrict(value) {
+  return normalizeText(value).replace(/\d$/, "$&区");
 }
 
 function rangeGroup(name, label, activeMin = "", activeMax = "", unit) {
@@ -1188,8 +1193,8 @@ function findSuggestions(kind, text, house) {
   const found = new Map();
   for (const item of filterOptions[kind] || []) {
     if (!item.name || (kind === "district" && house !== "all" && item.house !== house)) continue;
-    const names = kind === "party" ? [item.name, item.name_short, shortPartyName(item.name)] : [item.name];
-    if (names.some((name) => normalizeText(name).includes(query))) found.set(item.name, item);
+    const names = kind === "party" ? [item.name, item.name_short, shortPartyName(item.name)].map(normalizeText) : [normalizeDistrict(item.name)];
+    if (names.some((name) => name.includes(query))) found.set(item.name, item);
   }
   const items = [...found.values()];
   return kind === "district" ? items.sort((a, b) => a.name.localeCompare(b.name, "ja", { numeric: true })) : items;
@@ -1633,23 +1638,22 @@ function ageOnDate(birth, today) {
 function matchesAdvancedFilters(item, filters) {
   const partyNames = [item.party_name, item.party_short, shortPartyName(item.party_name || "")];
   if (filters.parties.length && !filters.parties.some((token) => matchesToken(token, partyNames))) return false;
-  if (filters.districts.length && !filters.districts.some((token) => matchesToken(token, [item.district_name]))) return false;
+  if (filters.districts.length && !filters.districts.some((token) => matchesToken(token, [item.district_name], normalizeDistrict))) return false;
   if (!matchesElectionRange(item, filters.electionMin, filters.electionMax)) return false;
   if (!matchesAgeRange(item, filters.ageMin, filters.ageMax)) return false;
   if (filters.proportional && filters.proportional !== "all" && !matchesProportionalFilter(item, filters.proportional)) return false;
   return true;
 }
 
-function matchesToken(token, names) {
+function matchesToken(token, names, normalize = normalizeText) {
   if (!isPartialToken(token)) return names[0] === token;
   const text = normalizeText(tokenText(token));
-  return names.some((name) => normalizeText(name).includes(text));
+  return names.some((name) => normalize(name).includes(text));
 }
 
 function matchesProportionalFilter(item, proportional) {
-  const isProportional = [item.district_type, item.election_type, item.district_name, item.block_name]
-    .filter(Boolean)
-    .some((value) => String(value).includes("比例"));
+  // 衆議院の比例は選挙区名が「東京」「近畿」などで「比例」の文字を含まないため、区分で判定する。
+  const isProportional = item.district_type === "proportional";
   return proportional === "proportional" ? isProportional : !isProportional;
 }
 
