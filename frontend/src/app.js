@@ -1,3 +1,5 @@
+import { careerGroups, isChairSpeech, speechExcerpt, speechTopics } from "./detail-text.js";
+
 const configuredApiBase = window.USHIGA_API_BASE || "";
 const isLocalFrontend = ["127.0.0.1", "localhost"].includes(window.location.hostname);
 const API_BASE =
@@ -6,6 +8,8 @@ const API_BASE =
     : configuredApiBase || "http://127.0.0.1:8000/v1";
 const BRAND_NAME = "ウシガー";
 const QUESTION_PAGE_SIZE = 50;
+const QUESTIONS_PER_COMMITTEE = 3;
+const COMMITTEE_LIST_SIZE = 5;
 const REQUEST_TIMEOUT_MS = 30000;
 const SLOW_NOTICE_MS = 5000;
 const MAX_SUGGESTIONS = 100;
@@ -637,24 +641,24 @@ async function renderDetail(signal) {
   page.className = "page-frame detail-page";
   page.innerHTML = `
     <button class="back-link" type="button" data-back>← 検索結果へ戻る</button>
-    <div class="detail-section" data-profile></div>
-    <div class="detail-section detail-rest is-waiting" data-rest>
-      <section class="hud-panel topic-ranking-data">
-        <div class="question-header">
-          <div>
-            <div class="panel-title">COMMITTEE CONTRIBUTION</div>
-            <h2>質疑回数が多い委員会</h2>
+    <div data-profile></div>
+    <div class="detail-rest is-waiting" data-rest>
+      <div class="detail-side">
+        <section class="hud-panel career-data">
+          <h2>経歴</h2>
+          <div data-career>${inlineLoading("経歴を読み込んでいます。")}</div>
+        </section>
+        <section class="hud-panel topic-ranking-data">
+          <div class="question-header">
+            <h2>質疑が多い委員会</h2>
+            <span>2023年以降</span>
           </div>
-          <span>2023年以降</span>
-        </div>
-        <div data-topics></div>
-      </section>
+          <div data-topics></div>
+        </section>
+      </div>
       <section class="hud-panel question-data">
         <div class="question-header">
-          <div>
-            <div class="panel-title">KOKKAI QUESTIONS</div>
-            <h2>質疑の詳細</h2>
-          </div>
+          <h2>直近の国会質疑</h2>
           <span data-question-count></span>
         </div>
         <div class="question-body" data-questions></div>
@@ -669,11 +673,15 @@ async function renderDetail(signal) {
   await Promise.all([
     loadInto(profile, {
       signal,
-      loadingHtml: `<section class="hud-panel">${inlineLoading("議員の情報を読み込んでいます。")}</section>`,
+      loadingHtml: `<section class="hud-panel detail-hero">${inlineLoading("議員の情報を読み込んでいます。")}</section>`,
       load: () => getLegislator(id, signal),
       show: (item) => {
-        profile.innerHTML = profileSections(item);
+        profile.innerHTML = profileHero(item);
+        page.querySelector("[data-career]").innerHTML = careerContent(item);
         rest.classList.remove("is-waiting");
+        profile.querySelectorAll("[data-jump]").forEach((button) => {
+          button.addEventListener("click", () => page.querySelector(button.dataset.jump).scrollIntoView());
+        });
       },
       // 本人の情報が出せないときは、委員会や質疑だけを残さずページ全体を再試行する。
       onError: () => {
@@ -694,158 +702,193 @@ async function renderDetail(signal) {
       loadingHtml: inlineLoading("質疑の内容を読み込んでいます。"),
       load: () => listLegislatorQuestions(id, { signal }),
       show: (data) => {
-        questions.innerHTML = questionList(data);
-        page.querySelector("[data-question-count]").textContent = questionCountLabel(data.items.length, data.count);
-        bindQuestionLoadMore(id, signal);
+        showQuestions(questions, { legislatorId: id, signal, items: data.items || [], total: data.count });
       }
     })
   ]);
 }
 
-function profileSections(item) {
-  const profileSource = item.profile_source_url || item.birth_date_source_url || item.election_count_source_url || item.career_source_url;
+function profileHero(item) {
+  const age = calculateAge(item);
   return `
-    <section class="detail-hero">
-      <section class="hud-panel profile-header">
-        <h1>${escapeHtml(item.name_kanji)} ${houseLabel(item.house)}議員</h1>
-        <p>${escapeHtml(item.name_kana)}</p>
-        <div class="segmented-control">
-          <span class="chip is-active">現職</span>
-          <span class="chip">${houseLabel(item.house)}</span>
-        </div>
-      </section>
-      <section class="hud-panel source-panel">
-        <div class="panel-title">DATA SOURCE</div>
-        <h2>${sourceLabel(item.profile_source_type, item.house)}</h2>
-        <p>プロフィール確認日: ${escapeHtml(item.profile_source_checked_at || "未取得")}</p>
-        ${profileSource ? `<a class="text-button" href="${escapeHtml(profileSource)}" target="_blank" rel="noreferrer">出典を開く</a>` : ""}
-      </section>
-    </section>
-    <section class="hud-panel basic-data">
-      <div class="panel-title">BASIC DATA</div>
-      <dl>
-        ${dataRow(item.caucus_name || item.party_checked_at ? "所属政党" : "所属政党・会派", item.party_name || "未確認")}
-        ${item.caucus_name ? dataRow("所属会派", item.caucus_name) : ""}
-        ${item.government_role ? dataRow("政府役職", item.government_role) : ""}
-        ${item.diet_role ? dataRow("国会役職", item.diet_role) : ""}
-        ${item.party_role ? dataRow("政党役職", item.party_role) : ""}
-        ${dataRow("選挙区", item.district_name || "未設定")}
-        ${dataRow("区分", districtTypeLabel(item.district_type))}
-        ${dataRow("当選年", item.election_year || "未設定")}
-        ${dataRow("当選回数", formatElectionCount(item))}
-        ${dataRow("生年月日", formatBirthDate(item))}
-        ${dataRow("年齢", calculateAge(item))}
+    <section class="hud-panel detail-hero">
+      <div class="hero-name">
+        <p class="hero-kana">${escapeHtml(item.name_kana || "")}</p>
+        <h1>${escapeHtml(item.name_kanji)}</h1>
+        <p class="hero-house">${houseLabel(item.house)}議員</p>
+      </div>
+      <dl class="hero-facts">
+        ${heroFact("年齢", age)}
+        ${heroFact("政党", item.party_name || "未確認")}
+        ${heroFact("選出選挙区", districtDisplayName(item), districtKind(item))}
+        ${heroFact("当選回数", formatElectionCount(item).replace(/\s|^当選/g, ""))}
       </dl>
-      <p class="detail-meta">${metaLine(item)}</p>
     </section>
-    <section class="hud-panel career-data">
-      <div class="panel-title">CAREER LOG</div>
-      <p>${escapeHtml(item.career_summary || "公式プロフィールから経歴を取得でき次第、ここに表示します。")}</p>
-    </section>
+    <nav class="detail-jump" aria-label="ページ内の移動">
+      <button type="button" data-jump=".career-data">経歴</button>
+      <button type="button" data-jump=".topic-ranking-data">委員会</button>
+      <button type="button" data-jump=".question-data">質疑</button>
+    </nav>
+  `;
+}
+
+function heroFact(label, value, note = "") {
+  return `<div><dt>${label}</dt><dd>${escapeHtml(value)}${note ? `<small>${escapeHtml(note)}</small>` : ""}</dd></div>`;
+}
+
+function districtDisplayName(item) {
+  if (!item.district_name) return "未設定";
+  if (item.district_type === "proportional") {
+    return item.house === "sangiin" && item.district_name === "比例" ? "比例（全国）" : item.district_name;
+  }
+  return item.house === "shugiin" && /\d$/.test(item.district_name) ? `${item.district_name}区` : item.district_name;
+}
+
+function districtKind(item) {
+  if (!item.district_name) return "";
+  if (item.district_type === "proportional") return "比例代表";
+  return item.house === "shugiin" ? "小選挙区" : "選挙区";
+}
+
+function careerContent(item) {
+  const groups = careerGroups(item.career_summary);
+  if (!groups.length) {
+    return `<p class="detail-note">公式プロフィールから経歴を取得でき次第、ここに表示します。</p>${sourceNote(item)}`;
+  }
+  return groups.map(careerGroup).join("") + sourceNote(item);
+}
+
+function careerGroup({ label, items, events }) {
+  const dated = events.filter((event) => event.when);
+  const undated = events.filter((event) => !event.when);
+  const list = (texts) => `<ul class="career-list">${texts.map((text) => `<li>${escapeHtml(text)}</li>`).join("")}</ul>`;
+  return `
+    <div class="career-group">
+      ${label ? `<h3>${escapeHtml(label)}</h3>` : ""}
+      ${items.length ? list(items) : ""}
+      ${
+        dated.length
+          ? `<dl class="career-timeline">${dated
+              .map(({ when, text }) => `<div><dt>${escapeHtml(when)}</dt><dd>${escapeHtml(text)}</dd></div>`)
+              .join("")}</dl>`
+          : ""
+      }
+      ${undated.length ? `<p class="detail-note">就任時期未確認（順不同）</p>${list(undated.map(({ text }) => text))}` : ""}
+    </div>
+  `;
+}
+
+function sourceNote(item) {
+  const url = item.career_source_url || item.profile_source_url;
+  const label = sourceLabel(item.profile_source_type, item.house);
+  return `
+    <p class="detail-note career-source">
+      出典: ${url ? `<a class="inline-link" href="${escapeHtml(url)}" target="_blank" rel="noreferrer">${label}</a>` : label}（確認日 ${escapeHtml(item.profile_source_checked_at || "未取得")}）
+    </p>
   `;
 }
 
 function topicRankingList(data) {
-  const items = (data.items || []).filter((item) => Number(item.current_rank) <= 10);
+  const items = [...(data.items || [])]
+    .sort((a, b) => Number(b.current_count) - Number(a.current_count) || Number(a.current_rank) - Number(b.current_rank))
+    .slice(0, COMMITTEE_LIST_SIZE);
   if (!items.length) {
-    return `<div class="empty-state">2023年以降、上位10位以内に入っている委員会はまだありません。</div>`;
+    return `<p class="detail-note">2023年以降の質疑はまだありません。</p>`;
   }
-  return `
-    <div class="topic-ranking-list">
-      ${items.map(topicRankingItem).join("")}
-    </div>
-  `;
+  return `<ol class="topic-ranking-list">${items.map(topicRankingItem).join("")}</ol>`;
 }
 
 function topicRankingItem(item) {
   return `
-    <article class="topic-ranking-item">
-      <div class="topic-ranking-summary">
-        <div>
-          <h3>${escapeHtml(item.topic)}</h3>
-          <p>${item.total_legislators}人中 ${item.current_rank}位</p>
-        </div>
-        <div class="topic-ranking-score">
-          <strong>${item.current_rank}位</strong>
-          <span>${item.current_count}回</span>
-        </div>
-      </div>
-    </article>
+    <li>
+      <span class="topic-name">${escapeHtml(item.topic)}</span>
+      <strong>${item.current_count}回</strong>
+      <span class="topic-rank${Number(item.current_rank) <= 10 ? " is-top" : ""}">${item.total_legislators}人中 ${item.current_rank}位</span>
+    </li>
   `;
 }
 
-function questionList(data) {
-  const items = data.items || [];
-  if (!items?.length) {
-    return `<div class="empty-state">保存済みの質疑データはまだありません。</div>`;
+function showQuestions(slot, view) {
+  const { items, total } = view;
+  const count = slot.closest(".question-data").querySelector("[data-question-count]");
+  if (!items.length) {
+    slot.innerHTML = `<p class="detail-note">保存済みの質疑データはまだありません。</p>`;
+    count.textContent = "";
+    return;
   }
-  const hasMore = items.length < data.count;
+  const rest = Math.max(0, (total || 0) - items.length);
+  count.textContent = rest ? `新しい順に${items.length}件 / 全${total}件` : `${items.length}件`;
+  slot.innerHTML = `
+    <p class="detail-note">トピックは、発言の中の言葉を自動で抜き出したものです。</p>
+    ${questionGroups(items).map((group) => questionGroup(group, rest > 0)).join("")}
+    ${rest ? `<button class="secondary-button question-more-button" type="button" data-load-questions>以前の質疑を読み込む（残り${rest}件）</button>` : ""}
+  `;
+  slot.querySelectorAll("[data-more-in-group]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const hidden = [...button.parentElement.querySelectorAll(".question-item[hidden]")];
+      hidden.forEach((item) => {
+        item.hidden = false;
+      });
+      hidden[0]?.querySelector("summary")?.focus({ preventScroll: true });
+      button.remove();
+    });
+  });
+  slot.querySelector("[data-load-questions]")?.addEventListener("click", (event) => loadMoreQuestions(slot, view, event.currentTarget));
+}
+
+async function loadMoreQuestions(slot, view, button) {
+  button.disabled = true;
+  button.textContent = "読み込み中";
+  slot.querySelector("[data-more-error]")?.remove();
+  try {
+    const next = await listLegislatorQuestions(view.legislatorId, { offset: view.items.length, signal: view.signal });
+    if (view.signal.aborted) return;
+    const items = [...view.items, ...(next.items || [])];
+    // 追加分がないときは、残りがない扱いにして同じ読み込みを繰り返さない。
+    showQuestions(slot, { ...view, items, total: next.items?.length ? (next.count ?? view.total) : items.length });
+  } catch (error) {
+    if (view.signal.aborted) return;
+    button.insertAdjacentHTML("beforebegin", `<p class="more-error" role="alert" data-more-error>${escapeHtml(errorMessage(error))}</p>`);
+    button.disabled = false;
+    button.textContent = "再試行";
+  }
+}
+
+// 質疑は新しい順に届くので、委員会も直近の質疑が新しい順に並ぶ。分科会と公聴会は元の委員会にまとめる。
+function questionGroups(items) {
+  const groups = new Map();
+  for (const item of items) {
+    const name = String(item.name_of_meeting || "会議名未取得").replace(/(委員会)(?:第.+分科会|公聴会)$/, "$1");
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(item);
+  }
+  return [...groups].map(([name, questions]) => ({ name, questions }));
+}
+
+function questionGroup({ name, questions }, isPartial) {
+  const rest = questions.length - QUESTIONS_PER_COMMITTEE;
   return `
-    <div class="question-list">
-      ${items.map(questionItem).join("")}
-    </div>
-    ${
-      hasMore
-        ? `<button class="secondary-button question-more-button" type="button" data-load-questions data-loaded="${items.length}" data-total="${data.count}">さらに表示</button>`
-        : ""
-    }
+    <section class="question-group">
+      <h3>${escapeHtml(name)}<span>${isPartial ? "直近" : ""}${questions.length}件</span></h3>
+      ${questions.map((item, index) => questionItem(item, name, index >= QUESTIONS_PER_COMMITTEE)).join("")}
+      ${rest > 0 ? `<button class="text-button" type="button" data-more-in-group>この委員会の質疑をあと${rest}件表示</button>` : ""}
+    </section>
   `;
 }
 
-function questionCountLabel(loaded, total) {
-  if (!total || loaded >= total) return `${total || loaded}件`;
-  return `${loaded} / ${total}件`;
-}
-
-function bindQuestionLoadMore(legislatorId, signal) {
-  const button = document.querySelector("[data-load-questions]");
-  if (!button) return;
-  button.addEventListener("click", async () => {
-    const list = document.querySelector(".question-list");
-    const countLabel = document.querySelector("[data-question-count]");
-    const loaded = Number(button.dataset.loaded || list?.querySelectorAll(".question-item").length || 0);
-    button.disabled = true;
-    button.textContent = "読み込み中";
-    document.querySelector("[data-more-error]")?.remove();
-    let next;
-    try {
-      next = await listLegislatorQuestions(legislatorId, { offset: loaded, signal });
-    } catch (error) {
-      if (signal.aborted) return;
-      button.insertAdjacentHTML("beforebegin", `<p class="more-error" role="alert" data-more-error>${escapeHtml(errorMessage(error))}</p>`);
-      button.disabled = false;
-      button.textContent = "再試行";
-      return;
-    }
-    if (signal.aborted) return;
-    if (!next.items.length || !list) {
-      button.remove();
-      return;
-    }
-    list.insertAdjacentHTML("beforeend", next.items.map(questionItem).join(""));
-    const nextLoaded = loaded + next.items.length;
-    const total = next.count ?? Number(button.dataset.total) ?? nextLoaded;
-    if (countLabel) countLabel.textContent = questionCountLabel(nextLoaded, total);
-    if (nextLoaded >= total) {
-      button.remove();
-      return;
-    }
-    button.dataset.loaded = String(nextLoaded);
-    button.dataset.total = String(total);
-    button.disabled = false;
-    button.textContent = "さらに表示";
-  });
-}
-
-function questionItem(item) {
+function questionItem(item, groupName, isHidden) {
+  const topics = speechTopics(item.speech);
+  const isChair = isChairSpeech(item.speech);
+  const meeting = item.name_of_meeting && item.name_of_meeting !== groupName ? item.name_of_meeting.replace(groupName, "") : "";
+  // 話題を確実に取り出せないときは、見出しを作らず発言の抜粋をそのまま見せる。
+  const headings = topics.length ? topics : isChair ? ["会議の進行役としての発言"] : [];
   return `
-    <article class="question-item">
-      <div class="question-meta">
-        <time datetime="${escapeHtml(item.date)}">${formatJapaneseDate(item.date)}</time>
-        <span>${escapeHtml(item.name_of_meeting)}</span>
-        ${item.speech_count > 1 ? `<span>${item.speech_count}発言を集約</span>` : ""}
-      </div>
-      <p>${escapeHtml(speechPreview(item.speech))}</p>
+    <article class="question-item${headings.length ? "" : " is-excerpt"}"${isHidden ? " hidden" : ""}>
+      <h4>
+        <time datetime="${escapeHtml(item.date)}">${formatJapaneseDate(item.date)}${meeting ? `<small>${escapeHtml(meeting)}</small>` : ""}</time>
+        ${headings.map((text) => `<span class="question-topic${topics.length ? "" : " is-plain"}">${escapeHtml(text)}</span>`).join("")}
+      </h4>
+      <p>${escapeHtml(speechExcerpt(item.speech))}</p>
       <details>
         <summary>全文を開く</summary>
         <div class="question-fulltext">${speechToHtml(item.speech)}</div>
@@ -1578,20 +1621,10 @@ function navInlineLink(label, view) {
   return `<a class="inline-link" href="?${params}">${escapeHtml(label)}</a>`;
 }
 
-function dataRow(label, value) {
-  return `<div><dt>${label}</dt><dd>${escapeHtml(String(value))}</dd></div>`;
-}
-
 function formatJapaneseDate(value) {
   const parsed = new Date(`${value}T00:00:00+09:00`);
   if (Number.isNaN(parsed.getTime())) return value || "";
   return `${parsed.getFullYear()}年${parsed.getMonth() + 1}月${parsed.getDate()}日`;
-}
-
-function speechPreview(value, length = 180) {
-  const text = String(value || "").replace(/\s+/g, " ").trim();
-  if (text.length <= length) return text;
-  return `${text.slice(0, length)}...`;
 }
 
 function speechToHtml(value) {
@@ -1604,18 +1637,6 @@ function speechToHtml(value) {
 function formatElectionCount(item) {
   if (item.election_count == null) return "未取得";
   return item.election_count_note || `${item.election_count}回`;
-}
-
-function formatBirthDate(item) {
-  if (!item.birth_date) return "未取得";
-  const date = new Date(`${item.birth_date}T00:00:00+09:00`);
-  if (Number.isNaN(date.getTime())) return item.birth_date;
-  const year = date.getFullYear();
-  const month = date.getMonth() + 1;
-  const day = date.getDate();
-  if (item.birth_date_precision === "year") return `${year}年`;
-  if (item.birth_date_precision === "month") return `${year}年${month}月`;
-  return `${year}年${month}月${day}日`;
 }
 
 function calculateAge(item) {
@@ -1721,12 +1742,6 @@ function options(values, activeValue) {
 
 function houseLabel(house) {
   return house === "shugiin" ? "衆議院" : "参議院";
-}
-
-function districtTypeLabel(type) {
-  if (type === "proportional" || type === "比例代表") return "比例選出";
-  if (type === "single" || type === "小選挙区" || type === "選挙区") return "選挙区選出";
-  return type || "未設定";
 }
 
 function shortPartyName(name) {
