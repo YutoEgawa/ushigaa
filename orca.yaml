@@ -1,0 +1,27 @@
+# ローカルのGitワークツリーを新規作成したときだけ実行する。
+# Node.jsの外部依存とロックファイルはない。Pythonはpyproject.tomlに従う。
+setupAgentStartupPolicy: wait-for-setup
+scripts:
+  setup: |
+    set -eu
+    sh scripts/run-modern-node.sh --version
+    if [ -L .venv ]; then
+      echo "共有環境への書き込みを防ぐため、処理を停止しました。" >&2
+      exit 1
+    fi
+    if [ -e .venv ]; then
+      .venv/bin/python -B -c 'import sys; assert sys.version_info >= (3, 11) and sys.prefix != sys.base_prefix'
+      .venv/bin/python -B -c 'import fastapi, httpx, pydantic_settings, uvicorn, pytest'
+      .venv/bin/python -m pip check
+      exit 0
+    fi
+    for py in python3 python3.12 python3.11 "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3"; do
+      if "$py" -B -c 'import sys, venv; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+        "$py" -m venv .venv
+        .venv/bin/python -m pip install --disable-pip-version-check -e '.[dev]'
+        .venv/bin/python -m pip check
+        exit 0
+      fi
+    done
+    echo "Python 3.11以上が必要です。" >&2
+    exit 1
