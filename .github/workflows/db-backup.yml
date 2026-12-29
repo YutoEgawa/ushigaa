@@ -1,0 +1,52 @@
+name: DB backup
+on:
+  schedule:
+    - cron: '37 18 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: db-backup
+jobs:
+  run:
+    if: github.ref == 'refs/heads/main'
+    environment: db-backup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p lists/partial
+          apt-get -o Dir::State::Lists="$PWD/lists" -o Debug::NoLocking=true update -qq
+          apt-get -o Dir::State::Lists="$PWD/lists" download age
+          dpkg-deb -x age_*.deb tools
+          echo "$RUNNER_TEMP/tools/usr/bin" >> "$GITHUB_PATH"
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+      - name: backup
+        env:
+          PGHOST: ${{ secrets.PGHOST }}
+          PGPORT: ${{ secrets.PGPORT }}
+          PGDATABASE: ${{ secrets.PGDATABASE }}
+          PGUSER: ${{ secrets.PGUSER }}
+          PGPASSWORD: ${{ secrets.PGPASSWORD }}
+          AGE_RECIPIENT: ${{ secrets.AGE_RECIPIENT }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          bash scripts/db_backup.sh
+      - name: Report outcome
+        if: always()
+        env:
+          HEARTBEAT: ${{ secrets.HEARTBEAT }}
+          OUTCOME: ${{ job.status }}
+        run: |
+          set +x
+          [[ "$HEARTBEAT" == https://* ]] || exit 1
+          suffix=""
+          if [[ "$OUTCOME" != success ]]; then suffix=/fail; fi
+          curl -qfs --proto '=https' --retry 2 --max-time 10 -o /dev/null "$HEARTBEAT$suffix"

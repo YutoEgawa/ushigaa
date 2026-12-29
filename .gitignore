@@ -6,6 +6,13 @@ __pycache__/
 .DS_Store
 *.egg-info/
 dist/
+backups/
+*.dump
+*.age
+*.agekey
+*.pgpass
+*.sql.gz
+*.sha256
 data/kokkai_import_batch_*.json
 data/kokkai_import_last_batch.json
 data/kokkai_question_group_histogram.svg

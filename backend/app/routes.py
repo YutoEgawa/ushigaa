@@ -1,8 +1,11 @@
+import asyncio
 import random
+import time
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from app.config import Settings, get_settings
 from app.email_sender import EmailNotConfiguredError, EmailSendError, send_contact_email
@@ -46,6 +49,36 @@ def get_supabase(settings: Annotated[Settings, Depends(get_settings)]) -> Supaba
 @router.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@router.get("/health/db")
+async def database_health(
+    request: Request, response: Response,
+    supabase: Annotated[SupabaseClient, Depends(get_supabase)],
+) -> dict[str, str]:
+    state = request.app.state
+    if not hasattr(state, "db_probe_lock"):
+        state.db_probe_lock = asyncio.Lock()
+        state.db_probe_until = 0.0
+    async with state.db_probe_lock:
+        if time.monotonic() >= state.db_probe_until:
+            try:
+                async with asyncio.timeout(5), httpx.AsyncClient() as client:
+                    result = await client.get(
+                        f"{supabase.settings.rest_url}/active_legislators",
+                        headers=supabase.headers, params={"select": "id", "limit": 1},
+                    )
+                    result.raise_for_status()
+                    rows = result.json()
+                    state.db_ok = isinstance(rows, list) and len(rows) == 1 and bool(rows[0].get("id"))
+            except (httpx.HTTPError, TimeoutError, ValueError, AttributeError):
+                state.db_ok = False
+            state.db_probe_until = time.monotonic() + 30
+        response.headers["Cache-Control"] = "no-store"
+        if not state.db_ok:
+            response.status_code = 503
+            return {"status": "unavailable"}
+        return {"status": "ok"}
 
 
 @router.get("/legislators", response_model=LegislatorListResponse)

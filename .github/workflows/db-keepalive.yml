@@ -1,0 +1,58 @@
+name: DB keepalive
+on:
+  schedule:
+    - cron: '17 23 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: db-keepalive
+jobs:
+  run:
+    if: github.ref == 'refs/heads/main'
+    environment: db-keepalive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: keepalive
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          start = time.monotonic()
+          for attempt in range(3):
+              try:
+                  url = os.environ["SUPABASE_URL"].rstrip("/")
+                  key = os.environ["SUPABASE_ANON_KEY"]
+                  if not url.startswith("https://") or not key:
+                      raise ValueError()
+                  req = urllib.request.Request(url + "/rest/v1/active_legislators?select=id&limit=1",
+                                               headers={"apikey": key})
+                  with urllib.request.build_opener(NoRedirect).open(req, timeout=10) as res:
+                      rows = json.loads(res.read(4096))
+                      if len(rows) == 1 and rows[0].get("id"):
+                          print(f"OK {time.monotonic()-start:.2f}s")
+                          break
+              except Exception:
+                  pass
+              if attempt < 2:
+                  time.sleep(15)
+          else:
+              raise SystemExit("DB probe failed")
+          PY
+      - name: Report outcome
+        if: always()
+        env:
+          HEARTBEAT: ${{ secrets.HEARTBEAT }}
+          OUTCOME: ${{ job.status }}
+        run: |
+          set +x
+          [[ "$HEARTBEAT" == https://* ]] || exit 1
+          suffix=""
+          if [[ "$OUTCOME" != success ]]; then suffix=/fail; fi
+          curl -qfs --proto '=https' --retry 2 --max-time 10 -o /dev/null "$HEARTBEAT$suffix"
