@@ -24,9 +24,16 @@ class LegislatorSummary(BaseModel):
     party_name: str | None = None
     party_short: str | None = None
     party_color: str | None = None
+    caucus_name: str | None = None
+    party_checked_at: date | None = None
+    government_role: str | None = None
+    diet_role: str | None = None
+    party_role: str | None = None
     district_name: str | None = None
     district_type: str | None = None
     block_name: str | None = None
+    term_start: date | None = None
+    term_end: date | None = None
     election_year: int | None = None
     election_type: str | None = None
     kokkai_question_count: int | None = None

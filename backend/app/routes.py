@@ -158,7 +158,7 @@ async def list_legislators_with_derived_filters(
     for row in rows:
         legislator_id = str(row.get("id"))
         question_count = counts.get(legislator_id, 0)
-        flags = role_flags.get(legislator_id, {})
+        flags = include_current_role(role_flags.get(legislator_id, {}), row.get("government_role"))
         has_role = bool(flags.get("has_executive_government_experience"))
         if government_role in {
             "prime_minister",
@@ -284,6 +284,22 @@ async def load_topic_question_counts(
     return topic_counts
 
 
+def include_current_role(flags: dict[str, bool], title: object) -> dict[str, bool]:
+    if not isinstance(title, str) or not title:
+        return flags
+    if title == "内閣総理大臣":
+        category = "prime_minister"
+    elif "政務官" in title:
+        category = "parliamentary_vice_minister"
+    elif "副大臣" in title:
+        category = "senior_vice_minister"
+    elif "大臣" in title or title.startswith(("内閣官房長官", "国家公安委員会委員長")):
+        category = "minister"
+    else:
+        return flags
+    return {**flags, f"has_{category}_experience": True, "has_executive_government_experience": True}
+
+
 async def load_government_role_flags(supabase: SupabaseClient) -> dict[str, dict[str, bool]]:
     flags: dict[str, dict[str, bool]] = {}
     limit = 1000
@@ -349,6 +365,11 @@ async def list_legislator_questions(
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> KokkaiQuestionListResponse:
+    active, _ = await supabase.get(
+        "active_legislators", {"select": "id", "id": f"eq.{legislator_id}", "limit": 1}
+    )
+    if not active:
+        raise HTTPException(status_code=404, detail="Legislator not found")
     rows, count = await supabase.get(
         "kokkai_question_group_rows",
         {
@@ -397,6 +418,7 @@ async def list_legislator_question_topic_rankings(
 
     rankings: list[KokkaiTopicRanking] = []
     for topic, counts in topic_counts.items():
+        counts = {k: v for k, v in counts.items() if k in legislator_lookup}
         current_count = counts.get(legislator_id, 0)
         if current_count <= 0:
             continue
@@ -446,7 +468,7 @@ async def list_question_topic_top_rankings(
     rankings: list[KokkaiTopicTopRanking] = []
     for topic, counts in topic_counts.items():
         ranked_counts = sorted(
-            counts.items(),
+            ((k, v) for k, v in counts.items() if k in legislator_lookup),
             key=lambda item: (-item[1], str(legislator_lookup.get(item[0], {}).get("name_kana") or "")),
         )
         items: list[KokkaiTopicTopRankingItem] = []
@@ -477,7 +499,7 @@ async def list_question_topic_top_rankings(
         rankings.append(
             KokkaiTopicTopRanking(
                 topic=topic,
-                total_legislators=len(counts),
+                total_legislators=len(ranked_counts),
                 items=items,
             )
         )
@@ -502,12 +524,11 @@ async def list_parties(
             "order": "alignment.asc,alignment_rank.asc,name.asc",
         },
     )
+    params = {"select": "party_name", "limit": "1000"}
     if house:
-        member_rows, _ = await supabase.get(
-            "active_legislators",
-            {"select": "party_name", "house": f"eq.{house}", "limit": 1000},
-        )
-        rows = apply_house_alignment_ranks(rows, member_rows)
+        params["house"] = f"eq.{house}"
+    member_rows, _ = await supabase.get("active_legislators", params)
+    rows = apply_house_alignment_ranks(rows, member_rows)
     return [Party.model_validate(row) for row in rows]
 
 
@@ -522,7 +543,11 @@ def apply_house_alignment_ranks(
             counts[party_name] = counts.get(party_name, 0) + 1
 
     ranked_rows: list[dict[str, object]] = []
-    for party in parties:
+    # 新しい党の色や与野党区分が未登録でも検索候補から落とさない。
+    known = {p.get("name") for p in parties}
+    additional = [{"name": name, "id": f"name:{name}", "alignment": "other"}
+                  for name in counts if name not in known]
+    for party in [*parties, *additional]:
         name = party.get("name")
         if not isinstance(name, str) or counts.get(name, 0) <= 0:
             continue
