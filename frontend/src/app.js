@@ -6,86 +6,19 @@ const API_BASE =
     : configuredApiBase || "http://127.0.0.1:8000/v1";
 const BRAND_NAME = "ウシガー";
 const QUESTION_PAGE_SIZE = 50;
-
-const fallbackLegislators = [
-  {
-    id: "2b3fc98c-0c82-4f95-a150-b9a67945c629",
-    name_kanji: "赤松 健",
-    name_kana: "あかまつ けん",
-    house: "sangiin",
-    party_name: "自由民主党",
-    party_short: "自民",
-    district_name: "比例",
-    district_type: "比例代表",
-    election_year: 2022
-  },
-  {
-    id: "sample-aisawa",
-    name_kanji: "逢沢 一郎",
-    name_kana: "あいさわ いちろう",
-    house: "shugiin",
-    party_name: "自由民主党",
-    party_short: "自民",
-    district_name: "岡山1区",
-    district_type: "小選挙区",
-    election_year: 2024
-  },
-  {
-    id: "sample-aoki-ai",
-    name_kanji: "青木 愛",
-    name_kana: "あおき あい",
-    house: "sangiin",
-    party_name: "立憲民主党",
-    party_short: "立憲",
-    district_name: "比例",
-    district_type: "比例代表",
-    election_year: 2025
-  },
-  {
-    id: "sample-aoki-kazuhiko",
-    name_kanji: "青木 一彦",
-    name_kana: "あおき かずひこ",
-    house: "sangiin",
-    party_name: "自由民主党",
-    party_short: "自民",
-    district_name: "鳥取・島根",
-    district_type: "選挙区",
-    election_year: 2025
-  }
-];
+const REQUEST_TIMEOUT_MS = 30000;
+const SLOW_NOTICE_MS = 5000;
+const MAX_SUGGESTIONS = 100;
+// 末尾に付けると「その文字を含むものすべて」を表す（例: 東京*）。URLにもこの形で残る。
+const PARTIAL_MARK = "*";
 
 const gaugeColors = ["#38D5FF", "#A7F83B", "#FFBE3D", "#B985FF", "#FF6B45", "#35E0A1", "#6F8CFF"];
-const ageMinOptions = [25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80];
-const ageMaxOptions = [29, 34, 39, 44, 49, 54, 59, 64, 69, 74, 79, 84];
-const electionCountOptions = Array.from({ length: 15 }, (_, index) => index + 1);
-const questionCountOptions = [0, 1, 2, 3, 5, 10, 20, 30, 50, 75, 100];
-const fallbackParties = [
-  { id: "party-ldp", name: "自由民主党", name_short: "自民", alignment: "ruling", alignment_rank: 1 },
-  { id: "party-ishin", name: "日本維新の会", name_short: "維新", alignment: "ruling", alignment_rank: 2 },
-  { id: "party-cdp", name: "立憲民主党", name_short: "立憲", alignment: "opposition", alignment_rank: 1 },
-  { id: "party-komei", name: "公明党", name_short: "公明", alignment: "opposition", alignment_rank: 2 }
-];
-const fallbackDistricts = [
-  { id: "district-okayama-1", name: "岡山1区", house: "shugiin" },
-  { id: "district-proportional", name: "比例", house: "sangiin" },
-  { id: "district-tottori-shimane", name: "鳥取・島根", house: "sangiin" }
-];
-const fallbackQuestions = [
-  {
-    date: "2025-11-20",
-    name_of_meeting: "文教科学委員会",
-    name_of_house: "参議院",
-    speaker: "赤松健",
-    speech_count: 3,
-    speech:
-      "○赤松健君 おはようございます。全国比例、赤松健でございます。質問の機会をありがとうございます。では、早速始めたいと思います。大臣の所信で、デジタル教科書の活用を進めるという御発言がございました。そこで、まずこのデジタル教科書に関してお伺いします。現状は、紙の教科書と全てが同内容のいわゆるデジタル化した教科書、これを代替教材として教育課程の一部において使用することが認められておりますが、デジタル教科書の今後の推進策に関して概要を教えてください。\n\n○赤松健君 ありがとうございます。十一月十八日に、読売新聞のアンケート調査なんですけれども、九十市区の教育委員会の六割がこのデジタル教科書で視力の低下とか使用の際の通信障害などを心配しているという記事があったんですけれども、もしこのような懸念とか心配があるとすればどのように対処していくのか、教えてください。\n\n○赤松健君 ありがとうございます。デジタル教科書の現在の、今現在の活用状況について教えてください。",
-    source_issue_ids: ["sample-issue"],
-    source_speech_ids: ["sample-speech-1", "sample-speech-2", "sample-speech-3"]
-  }
-];
-
 let state = readState();
 let apiOffline = false;
+// 画面を切り替えるたびに更新し、前の画面の読み込みを中断する。
+let screenController = new AbortController();
+// 政党・選挙区の候補。null は読み込み前、false は取得失敗。
+const filterOptions = { party: null, district: null };
 const root = document.querySelector("#root");
 
 window.addEventListener("popstate", () => {
@@ -138,6 +71,7 @@ function navigate(next) {
   history.pushState(null, "", query ? `?${query}` : location.pathname);
   state = readState();
   render();
+  window.scrollTo(0, 0);
 }
 
 function readListParam(params, key, fallback = "") {
@@ -150,16 +84,108 @@ function setListParam(params, key, values) {
   if (uniqueValues.length) params.set(key, uniqueValues.join(","));
 }
 
+class RequestError extends Error {
+  constructor(kind) {
+    super(kind);
+    this.kind = kind;
+  }
+}
+
+async function request(path, { signal, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  signal?.addEventListener("abort", abort);
+  let timedOut = false;
+  const timer = timeoutMs
+    ? setTimeout(() => {
+        timedOut = true;
+        abort();
+      }, timeoutMs)
+    : null;
+  try {
+    const response = await fetch(`${API_BASE}${path}`, { signal: controller.signal });
+    if (!response.ok) throw new RequestError(response.status === 404 ? "not-found" : "server");
+    return await response.json();
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+    if (timedOut) throw new RequestError("timeout");
+    throw new RequestError(navigator.onLine === false ? "offline" : "server");
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+// トップページと「国会での活動」用。失敗しても画面を止めず、代わりの値を返す。
 async function api(path, fallback) {
   try {
-    const response = await fetch(`${API_BASE}${path}`);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await request(path, { timeoutMs: 0 });
     apiOffline = false;
-    return await response.json();
+    return data;
   } catch {
     apiOffline = true;
     return fallback;
   }
+}
+
+function errorMessage(error) {
+  return {
+    offline: "インターネットにつながっていないようです。接続を確認してから、もう一度お試しください。",
+    timeout: "時間がかかりすぎたため、読み込みを中断しました。もう一度お試しください。",
+    "not-found": "この議員の情報は見つかりませんでした。"
+  }[error?.kind] || "ただいま情報を取得できません。少し待ってから、もう一度お試しください。";
+}
+
+// 読み込み中、5秒後の案内、失敗時の再試行をまとめて扱う。
+async function loadInto(slot, { signal, loadingHtml, load, show, onError, retry }) {
+  slot.innerHTML = loadingHtml;
+  slot.setAttribute("aria-busy", "true");
+  const slowTimer = setTimeout(() => {
+    const notice = slot.querySelector("[data-slow-notice]");
+    if (notice) notice.textContent = "初回は時間がかかることがあります。このままお待ちください。";
+  }, SLOW_NOTICE_MS);
+  try {
+    const data = await load();
+    if (signal.aborted) return;
+    show(data);
+  } catch (error) {
+    if (signal.aborted) return;
+    if (!(error instanceof RequestError)) console.error(error);
+    onError?.(error);
+    slot.innerHTML = errorState(error);
+    slot.querySelector("[data-retry]")?.addEventListener(
+      "click",
+      retry || (() => loadInto(slot, { signal, loadingHtml, load, show, onError, retry }))
+    );
+    slot.querySelector("[data-to-search]")?.addEventListener("click", () => navigate({ view: "search" }));
+  } finally {
+    clearTimeout(slowTimer);
+    slot.removeAttribute("aria-busy");
+  }
+}
+
+function errorState(error) {
+  return `
+    <div class="error-state" role="alert">
+      <p>${escapeHtml(errorMessage(error))}</p>
+      ${
+        error?.kind === "not-found"
+          ? `<button class="secondary-button" type="button" data-to-search>検索へ戻る</button>`
+          : `<button class="primary-button" type="button" data-retry>再試行</button>`
+      }
+    </div>
+  `;
+}
+
+function inlineLoading(message) {
+  return `
+    <div class="inline-loading" role="status">
+      <div class="scan-bars" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+      <p>${escapeHtml(message)}</p>
+      <p class="slow-notice" data-slow-notice></p>
+    </div>
+  `;
 }
 
 async function listLegislators({
@@ -172,7 +198,7 @@ async function listLegislators({
   governmentRole = "all",
   limit = 24,
   offset = 0
-} = {}) {
+} = {}, signal) {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (q) params.set("q", q);
   if (house !== "all") params.set("house", house);
@@ -181,105 +207,65 @@ async function listLegislators({
   if (questionMin !== "") params.set("question_count_min", questionMin);
   if (questionMax !== "") params.set("question_count_max", questionMax);
   if (governmentRole !== "all") params.set("government_role", governmentRole);
-  const fallbackItems = fallbackLegislators.filter((item) => {
-    const matchesHouse = house === "all" || item.house === house;
-    const matchesParty = !party || item.party_name === party;
-    const matchesDistrict = !district || item.district_name === district;
-    const matchesGovernmentRole = matchesGovernmentRoleFilter(item, governmentRole);
-    const matchesQuery =
-      !q ||
-      item.name_kanji.includes(q) ||
-      item.name_kana.includes(q) ||
-      item.party_name.includes(q) ||
-      item.district_name.includes(q);
-    return matchesHouse && matchesParty && matchesDistrict && matchesGovernmentRole && matchesQuery;
-  });
-  return api(`/legislators?${params}`, {
-    items: fallbackItems,
-    count: fallbackItems.length,
-    limit,
-    offset: 0
-  });
+  return request(`/legislators?${params}`, { signal });
 }
 
-async function listFilteredLegislators({
-  q = "",
-  house = "all",
-  parties = [],
-  districts = [],
-  ageMin = "",
-  ageMax = "",
-  electionMin = "",
-  electionMax = "",
-  questionMin = "",
-  questionMax = "",
-  governmentRole = "all",
-  proportional = "all"
-} = {}) {
-  const hasAdvancedFilters =
-    parties.length ||
-    districts.length ||
-    ageMin ||
-    ageMax ||
-    electionMin ||
-    electionMax ||
+async function listFilteredLegislators(filters, signal) {
+  const { q, house, parties, districts, questionMin, questionMax, governmentRole, proportional } = filters;
+  const needsLocalFilter =
+    parties.length > 1 ||
+    districts.length > 1 ||
+    [...parties, ...districts].some(isPartialToken) ||
+    filters.ageMin ||
+    filters.ageMax ||
+    filters.electionMin ||
+    filters.electionMax ||
     questionMin !== "" ||
     questionMax !== "" ||
     governmentRole !== "all" ||
     proportional !== "all";
-  if (!hasAdvancedFilters) {
-    return listLegislators({ q, house, limit: 50, offset: 0 });
+  if (!needsLocalFilter) {
+    return listLegislators({ q, house, party: parties[0] || "", district: districts[0] || "", limit: 50 }, signal);
   }
-  if (
-    parties.length <= 1 &&
-    districts.length <= 1 &&
-    !ageMin &&
-    !ageMax &&
-    !electionMin &&
-    !electionMax &&
-    questionMin === "" &&
-    questionMax === "" &&
-    governmentRole === "all" &&
-    proportional === "all"
-  ) {
-    return listLegislators({ q, house, party: parties[0] || "", district: districts[0] || "", limit: 50, offset: 0 });
-  }
-  const firstPage = await listLegislators({ q, house, questionMin, questionMax, governmentRole, limit: 100, offset: 0 });
-  let items = [...firstPage.items];
-  const total = firstPage.count ?? firstPage.items.length;
-  for (let offset = firstPage.items.length; offset < total; offset += 100) {
-    const page = await listLegislators({ q, house, questionMin, questionMax, governmentRole, limit: 100, offset });
-    items = items.concat(page.items);
-    if (!page.items.length) break;
-  }
-  const filteredItems = items
-    .filter((item) => matchesAdvancedFilters(item, { parties, districts, ageMin, ageMax, electionMin, electionMax, proportional }));
-  return {
-    items: filteredItems,
-    count: filteredItems.length,
-    limit: filteredItems.length,
-    offset: 0
+  const query = {
+    // 「東京」のような選挙区の部分一致だけなら、先にAPI側で候補を減らして通信回数を抑える。
+    q: q || districtKeyword(districts),
+    house,
+    party: parties.length === 1 && !isPartialToken(parties[0]) ? parties[0] : "",
+    district: districts.length === 1 && !isPartialToken(districts[0]) ? districts[0] : "",
+    questionMin,
+    questionMax,
+    governmentRole,
+    limit: 100
   };
+  let items = [];
+  let total = 0;
+  do {
+    const page = await listLegislators({ ...query, offset: items.length }, signal);
+    if (!page.items.length) break;
+    items = items.concat(page.items);
+    total = page.count ?? items.length;
+  } while (items.length < total);
+  const filteredItems = items.filter((item) => matchesAdvancedFilters(item, filters));
+  return { items: filteredItems, count: filteredItems.length };
 }
 
-async function getLegislator(id) {
-  return api(`/legislators/${id}`, fallbackLegislators.find((item) => item.id === id) || fallbackLegislators[0]);
+function districtKeyword(districts) {
+  if (districts.length !== 1 || !isPartialToken(districts[0])) return "";
+  const text = tokenText(districts[0]).replace(/(\d)区$/, "$1");
+  return text.length <= 50 && /^[\p{L}\p{N}ー]+$/u.test(text) ? text : "";
 }
 
-async function listLegislatorQuestions(id, { limit = QUESTION_PAGE_SIZE, offset = 0 } = {}) {
-  const fallbackIds = new Set(["sample-akama-ken", "2b3fc98c-0c82-4f95-a150-b9a67945c629"]);
-  const fallback = fallbackIds.has(id)
-    ? await getAkamatsuQuestionFixture({ limit, offset })
-    : { items: [], count: 0, from_date: "2023-01-01" };
-  return api(`/legislators/${id}/questions?from=2023-01-01&limit=${limit}&offset=${offset}`, fallback);
+async function getLegislator(id, signal) {
+  return request(`/legislators/${encodeURIComponent(id)}`, { signal });
 }
 
-async function listLegislatorQuestionTopicRankings(id) {
-  return api(`/legislators/${id}/question-topic-rankings?from=2023-01-01`, {
-    items: [],
-    from_date: "2023-01-01",
-    unit: "question_group"
-  });
+async function listLegislatorQuestions(id, { limit = QUESTION_PAGE_SIZE, offset = 0, signal } = {}) {
+  return request(`/legislators/${encodeURIComponent(id)}/questions?from=2023-01-01&limit=${limit}&offset=${offset}`, { signal });
+}
+
+async function listLegislatorQuestionTopicRankings(id, signal) {
+  return request(`/legislators/${encodeURIComponent(id)}/question-topic-rankings?from=2023-01-01`, { signal });
 }
 
 async function listQuestionTopicTopRankings() {
@@ -290,40 +276,22 @@ async function listQuestionTopicTopRankings() {
   });
 }
 
-async function getAkamatsuQuestionFixture({ limit = QUESTION_PAGE_SIZE, offset = 0 } = {}) {
-  try {
-    const response = await fetch("./data/kokkai_questions_akamatsu.json");
-    if (response.ok) return sliceQuestionFixture(await response.json(), limit, offset);
-  } catch {
-    // Fall through to the tiny inline fixture when local static data is unavailable.
+// 候補は一度取得したら使い回す。取得できなくても、入力した文字のまま検索できる。
+function loadFilterOptions() {
+  for (const [kind, path] of [["party", "/parties"], ["district", "/districts"]]) {
+    if (filterOptions[kind]) continue;
+    filterOptions[kind] = null;
+    request(path)
+      .then((items) => {
+        filterOptions[kind] = items;
+      })
+      .catch(() => {
+        filterOptions[kind] ||= false;
+      })
+      .finally(() => {
+        document.querySelectorAll(`[data-suggest-kind="${kind}"]`).forEach((group) => group.dispatchEvent(new Event("optionschange")));
+      });
   }
-  return sliceQuestionFixture({ items: fallbackQuestions, count: fallbackQuestions.length, from_date: "2023-01-01" }, limit, offset);
-}
-
-function sliceQuestionFixture(data, limit, offset) {
-  const items = data.items || [];
-  return {
-    ...data,
-    items: items.slice(offset, offset + limit),
-    count: data.count ?? items.length
-  };
-}
-
-async function listParties(house = "all") {
-  const path = house === "all" ? "/parties" : `/parties?house=${house}`;
-  return api(path, fallbackParties);
-}
-
-async function listDistricts(house = "all") {
-  const path = house === "all" ? "/districts" : `/districts?house=${house}`;
-  return api(path, fallbackDistricts.filter((item) => house === "all" || item.house === house));
-}
-
-function fallbackPowerMap() {
-  return {
-    shugiin: buildGaugeData("衆議院", fallbackLegislators.filter((item) => item.house === "shugiin"), fallbackParties),
-    sangiin: buildGaugeData("参議院", fallbackLegislators.filter((item) => item.house === "sangiin"), fallbackParties)
-  };
 }
 
 async function getPowerMap() {
@@ -334,20 +302,10 @@ async function listFeaturedFreshmen(limit = 3) {
   return api(`/featured-freshmen?limit=${limit}`, []);
 }
 
-async function listAllLegislatorsByHouse(house) {
-  const items = [];
-  let offset = 0;
-  const limit = 100;
-  while (true) {
-    const data = await listLegislators({ house, limit, offset });
-    items.push(...data.items);
-    if (data.items.length < limit) break;
-    offset += limit;
-  }
-  return items;
-}
-
 async function render() {
+  screenController.abort();
+  screenController = new AbortController();
+  const { signal } = screenController;
   root.innerHTML = `
     <div class="app-shell">
       ${siteHeader()}
@@ -355,28 +313,28 @@ async function render() {
       ${siteFooter()}
     </div>
   `;
-  bindHeader();
-  if (state.view === "search") await renderSearch();
-  else if (state.view === "detail" && state.id) await renderDetail();
-  else if (state.view === "activity") await renderActivity();
+  bindHeader(signal);
+  if (state.view === "search") await renderSearch(signal);
+  else if (state.view === "detail" && state.id) await renderDetail(signal);
+  else if (state.view === "activity") await renderActivity(signal);
   else if (state.view === "about") renderAbout();
   else if (state.view === "contact") renderContact();
   else if (state.view === "terms") renderTerms();
   else if (state.view === "privacy") renderPrivacy();
-  else await renderTop();
+  else await renderTop(signal);
 }
 
 function siteHeader() {
   return `
     <header class="site-header">
       <button class="brand-button" data-nav="top">${BRAND_NAME}</button>
-      <nav class="site-nav" aria-label="Primary navigation">
+      <nav class="site-nav" id="site-nav" aria-label="Primary navigation">
         <button class="nav-link ${state.view === "top" || state.view === "search" || state.view === "detail" ? "is-active" : ""}" data-nav="top">議員検索</button>
         <button class="nav-link ${state.view === "activity" ? "is-active" : ""}" data-nav="activity">国会での活動</button>
         <button class="nav-link ${state.view === "about" ? "is-active" : ""}" data-nav="about">ウシガーについて</button>
         <button class="nav-link ${state.view === "contact" ? "is-active" : ""}" data-nav="contact">問い合わせ</button>
       </nav>
-      <button class="menu-button" aria-label="メニュー">☰</button>
+      <button class="menu-button" type="button" aria-label="メニュー" aria-expanded="false" aria-controls="site-nav">☰</button>
     </header>
   `;
 }
@@ -396,51 +354,43 @@ function siteFooter() {
   `;
 }
 
-function bindHeader() {
+function bindHeader(signal) {
+  const header = document.querySelector(".site-header");
+  const menuButton = header.querySelector(".menu-button");
+  const setMenuOpen = (isOpen) => {
+    header.classList.toggle("is-menu-open", isOpen);
+    menuButton.setAttribute("aria-expanded", String(isOpen));
+    menuButton.textContent = isOpen ? "×" : "☰";
+  };
+  menuButton.addEventListener("click", () => setMenuOpen(!header.classList.contains("is-menu-open")));
+  document.addEventListener("click", (event) => {
+    if (!header.contains(event.target)) setMenuOpen(false);
+  }, { signal });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !header.classList.contains("is-menu-open")) return;
+    setMenuOpen(false);
+    menuButton.focus();
+  }, { signal });
   document.querySelectorAll("[data-nav]").forEach((button) => {
     button.addEventListener("click", () => navigate({ view: button.dataset.nav }));
   });
 }
 
-async function renderTop() {
+async function renderTop(signal) {
   const page = document.querySelector("#page");
-  renderTopContent({
-    page,
-    parties: fallbackParties,
-    districts: fallbackDistricts,
-    powerMap: null,
-    featuredFreshmen: null,
-    isLoading: true
-  });
-
-  const [parties, districts, powerMap, featuredFreshmen] = await Promise.all([
-    listParties(),
-    listDistricts(state.house),
-    getPowerMap(),
-    listFeaturedFreshmen(3)
-  ]);
-  if (state.view !== "top") return;
-  renderTopContent({ page, parties, districts, powerMap, featuredFreshmen });
-}
-
-function renderTopContent({ page, parties, districts, powerMap, featuredFreshmen, isLoading = false }) {
   page.className = "page-frame top-page";
   page.innerHTML = `
     ${topPageTabs("search")}
-    ${fallbackBanner()}
+    <div data-top-banner>${fallbackBanner()}</div>
     <section class="top-control-row">
-      ${commandSearch("", { house: "all", parties: [], districts: [], ageMin: "", ageMax: "", electionMin: "", electionMax: "", questionMin: "", questionMax: "", governmentRole: "all", proportional: "all" }, parties, districts)}
+      ${commandSearch()}
       ${quickSearchPanel()}
     </section>
-    <section class="power-map-strip" aria-label="勢力図">
-      ${powerMap ? `${gauge(powerMap.shugiin)}${gauge(powerMap.sangiin)}` : powerMapLoadingPanels(isLoading)}
-    </section>
+    <section class="power-map-strip" aria-label="勢力図">${powerMapLoadingPanels(true)}</section>
     <section class="hud-panel featured-freshmen-panel">
       <div class="panel-title">注目の大型新人議員</div>
-      <p class="panel-note">${isLoading ? "最新データを読み込み中です。" : "当選1回目の議員からランダムに表示しています。"}</p>
-      <div class="featured-grid">
-        ${featuredFreshmen === null ? loadingCards("大型新人議員を読み込み中です。") : featuredFreshmenCards(featuredFreshmen)}
-      </div>
+      <p class="panel-note">最新データを読み込み中です。</p>
+      <div class="featured-grid">${loadingCards("大型新人議員を読み込み中です。")}</div>
     </section>
     <section class="hud-panel top-intro-panel" aria-label="ウシガーの説明">
       <div>
@@ -452,16 +402,27 @@ function renderTopContent({ page, parties, districts, powerMap, featuredFreshmen
   `;
   bindCommandSearch();
   bindTopPageTabs();
-  bindOpenDetails();
   bindQuickSearch();
   bindTopIntro();
+  loadFilterOptions();
+
+  const [powerMap, featuredFreshmen] = await Promise.all([getPowerMap(), listFeaturedFreshmen(3)]);
+  if (signal.aborted) return;
+  // 入力中の検索条件が消えないよう、読み込んだ部分だけを差し替える。
+  page.querySelector("[data-top-banner]").innerHTML = fallbackBanner();
+  page.querySelector(".power-map-strip").innerHTML = powerMap
+    ? `${gauge(powerMap.shugiin)}${gauge(powerMap.sangiin)}`
+    : powerMapLoadingPanels(false);
+  page.querySelector(".featured-freshmen-panel .panel-note").textContent = "当選1回目の議員からランダムに表示しています。";
+  page.querySelector(".featured-grid").innerHTML = featuredFreshmenCards(featuredFreshmen);
+  bindOpenDetails();
 }
 
-async function renderActivity() {
+async function renderActivity(signal) {
   const page = document.querySelector("#page");
   renderActivityContent(page, null, true);
   const rankings = await listQuestionTopicTopRankings();
-  if (state.view !== "activity") return;
+  if (signal.aborted) return;
   renderActivityContent(page, rankings);
 }
 
@@ -550,73 +511,101 @@ function loadingCards(message) {
   return `<div class="empty-state">${escapeHtml(message)}</div>`;
 }
 
-async function renderSearch() {
+async function renderSearch(signal) {
+  const filters = state;
   const page = document.querySelector("#page");
-  renderSearchContent({
-    page,
-    data: null,
-    parties: fallbackParties,
-    districts: fallbackDistricts.filter((item) => state.house === "all" || item.house === state.house),
-    isLoading: true
-  });
-
-  const [data, parties, districts] = await Promise.all([
-    listFilteredLegislators({
-      q: state.q,
-      house: state.house,
-      parties: state.parties,
-      districts: state.districts,
-      ageMin: state.ageMin,
-      ageMax: state.ageMax,
-      electionMin: state.electionMin,
-      electionMax: state.electionMax,
-      questionMin: state.questionMin,
-      questionMax: state.questionMax,
-      governmentRole: state.governmentRole,
-      proportional: state.proportional
-    }),
-    listParties(),
-    listDistricts(state.house)
-  ]);
-  if (state.view !== "search") return;
-  renderSearchContent({ page, data, parties, districts });
-}
-
-function renderSearchContent({ page, data, parties, districts, isLoading = false }) {
   page.className = "page-frame search-page";
   page.innerHTML = `
     <section class="hud-panel filter-panel search-filter-panel">
-      <div class="panel-title">政治家を探す</div>
-      ${searchFilterControls("result", state, parties, districts)}
-      <button class="primary-button" data-apply-filters>この条件で検索</button>
-      <button class="secondary-button" data-clear>条件をクリア</button>
+      <button class="secondary-button filter-toggle" type="button" data-toggle-filters aria-expanded="false" aria-controls="filter-body">条件を変更</button>
+      <div class="filter-body" id="filter-body">
+        <div class="panel-title">政治家を探す</div>
+        ${searchFilterControls("result", filters)}
+        <button class="primary-button" type="button" data-apply-filters>この条件で検索</button>
+        <button class="secondary-button" type="button" data-clear>条件をクリア</button>
+      </div>
     </section>
     <section class="hud-panel search-results">
       <div class="search-results-head">
-        <input value="${escapeHtml(state.q)}" aria-label="検索キーワード" id="result-search" />
-        <span>${searchResultStatus(data, isLoading)}</span>
+        <div class="search-row">
+          <input value="${escapeHtml(filters.q)}" placeholder="氏名・よみ・政党・選挙区で検索" aria-label="検索キーワード" id="result-search" />
+          <button class="primary-button" type="button" data-apply-filters>検索</button>
+        </div>
+        <h1 class="result-heading" aria-live="polite"></h1>
       </div>
-      <div class="results-list">
-        ${isLoading ? searchLoadingState() : searchResultList(data)}
-      </div>
+      <div class="results-list"></div>
     </section>
   `;
-  document.querySelector("#result-search").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      navigate({ view: "search", q: event.target.value, ...collectSearchFilters(document.querySelector(".search-filter-panel")) });
+  const panel = page.querySelector(".search-filter-panel");
+  const input = page.querySelector("#result-search");
+  const submit = () => navigate({ view: "search", q: input.value.trim(), ...collectSearchFilters(panel) });
+  input.addEventListener("keydown", (event) => {
+    if (isEnter(event)) submit();
+  });
+  bindSearchFilterChips(".search-filter-panel", submit);
+  page.querySelectorAll("[data-apply-filters]").forEach((button) => button.addEventListener("click", submit));
+  page.querySelector("[data-clear]").addEventListener("click", () => navigate({ view: "search", q: filters.q, house: "all" }));
+  page.querySelector("[data-toggle-filters]").addEventListener("click", (event) => {
+    const isOpen = panel.classList.toggle("is-open");
+    event.currentTarget.setAttribute("aria-expanded", String(isOpen));
+    event.currentTarget.textContent = isOpen ? "条件を閉じる" : "条件を変更";
+  });
+  loadFilterOptions();
+
+  const heading = page.querySelector(".result-heading");
+  const results = page.querySelector(".results-list");
+  const summary = filterSummary(filters);
+  await loadInto(results, {
+    signal,
+    loadingHtml: searchLoadingState(),
+    load: () => {
+      heading.textContent = `${summary}｜検索中`;
+      return listFilteredLegislators(filters, signal);
+    },
+    show: (data) => {
+      heading.textContent = `${summary}｜${resultCountLabel(data)}`;
+      results.innerHTML = searchResultList(data);
+      bindOpenDetails();
+    },
+    onError: () => {
+      heading.textContent = `${summary}｜表示できませんでした`;
     }
   });
-  bindSearchFilterChips(".search-filter-panel");
-  document.querySelector("[data-apply-filters]").addEventListener("click", () => {
-    navigate({ view: "search", q: document.querySelector("#result-search").value, ...collectSearchFilters(document.querySelector(".search-filter-panel")) });
-  });
-  document.querySelector("[data-clear]").addEventListener("click", () => navigate({ view: "search", q: state.q, house: "all" }));
-  bindOpenDetails();
 }
 
-function searchResultStatus(data, isLoading) {
-  if (isLoading) return "検索中 / データリンク確立中";
-  return `${state.q ? `検索: "${escapeHtml(state.q)}"` : "すべての議員"} / ${data.count ?? data.items.length}件`;
+function resultCountLabel(data) {
+  const total = data.count ?? data.items.length;
+  return total > data.items.length ? `${total}件中 ${data.items.length}件を表示` : `${total}件`;
+}
+
+function filterSummary(filters) {
+  const labels = [
+    filters.q ? `「${filters.q}」` : "",
+    filters.house !== "all" ? houseLabel(filters.house) : "",
+    filters.proportional === "proportional" ? "比例" : filters.proportional === "non_proportional" ? "比例以外" : "",
+    filters.parties.map(tokenLabel).join("または"),
+    filters.districts.map(tokenLabel).join("または"),
+    rangeLabel(filters.ageMin, filters.ageMax, "", "歳"),
+    rangeLabel(filters.electionMin, filters.electionMax, "当選", "回"),
+    rangeLabel(filters.questionMin, filters.questionMax, "質疑", "回"),
+    {
+      has: "政府役職あり",
+      none: "政府役職なし",
+      prime_minister: "総理大臣経験あり",
+      minister: "大臣経験あり",
+      senior_vice_minister: "副大臣経験あり",
+      parliamentary_vice_minister: "政務官経験あり"
+    }[filters.governmentRole] || ""
+  ].filter(Boolean);
+  return labels.join("・") || "すべての議員";
+}
+
+function rangeLabel(min, max, prefix, unit) {
+  if (min === "" && max === "") return "";
+  if (min === max) return `${prefix}${min}${unit}`;
+  if (max === "") return `${prefix}${min}${unit}以上`;
+  if (min === "") return `${prefix}${max}${unit}以下`;
+  return `${prefix}${min}〜${max}${unit}`;
 }
 
 function searchResultList(data) {
@@ -627,12 +616,13 @@ function searchResultList(data) {
 
 function searchLoadingState() {
   return `
-    <section class="search-loading" role="status" aria-live="polite">
+    <section class="search-loading" role="status">
       <div class="scan-core" aria-hidden="true"><span></span><i></i></div>
       <div class="scan-copy">
         <p class="panel-title">SEARCHING DATABASE</p>
         <h2>政治家データをスキャン中</h2>
         <p>条件に一致する議員を照合しています。</p>
+        <p class="slow-notice" data-slow-notice></p>
       </div>
       <div class="scan-bars" aria-hidden="true">
         <span></span><span></span><span></span><span></span><span></span>
@@ -641,17 +631,80 @@ function searchLoadingState() {
   `;
 }
 
-async function renderDetail() {
-  const [item, questions, topicRankings] = await Promise.all([
-    getLegislator(state.id),
-    listLegislatorQuestions(state.id),
-    listLegislatorQuestionTopicRankings(state.id)
-  ]);
+async function renderDetail(signal) {
+  const { id } = state;
   const page = document.querySelector("#page");
-  const profileSource = item.profile_source_url || item.birth_date_source_url || item.election_count_source_url || item.career_source_url;
   page.className = "page-frame detail-page";
   page.innerHTML = `
-    <button class="back-link" data-back>← 検索結果へ戻る</button>
+    <button class="back-link" type="button" data-back>← 検索結果へ戻る</button>
+    <div class="detail-section" data-profile></div>
+    <div class="detail-section detail-rest is-waiting" data-rest>
+      <section class="hud-panel topic-ranking-data">
+        <div class="question-header">
+          <div>
+            <div class="panel-title">COMMITTEE CONTRIBUTION</div>
+            <h2>質疑回数が多い委員会</h2>
+          </div>
+          <span>2023年以降</span>
+        </div>
+        <div data-topics></div>
+      </section>
+      <section class="hud-panel question-data">
+        <div class="question-header">
+          <div>
+            <div class="panel-title">KOKKAI QUESTIONS</div>
+            <h2>質疑の詳細</h2>
+          </div>
+          <span data-question-count></span>
+        </div>
+        <div class="question-body" data-questions></div>
+      </section>
+    </div>
+  `;
+  page.querySelector("[data-back]").addEventListener("click", () => history.back());
+  const profile = page.querySelector("[data-profile]");
+  const rest = page.querySelector("[data-rest]");
+  const topics = page.querySelector("[data-topics]");
+  const questions = page.querySelector("[data-questions]");
+  await Promise.all([
+    loadInto(profile, {
+      signal,
+      loadingHtml: `<section class="hud-panel">${inlineLoading("議員の情報を読み込んでいます。")}</section>`,
+      load: () => getLegislator(id, signal),
+      show: (item) => {
+        profile.innerHTML = profileSections(item);
+        rest.classList.remove("is-waiting");
+      },
+      // 本人の情報が出せないときは、委員会や質疑だけを残さずページ全体を再試行する。
+      onError: () => {
+        rest.hidden = true;
+      },
+      retry: () => render()
+    }),
+    loadInto(topics, {
+      signal,
+      loadingHtml: inlineLoading("委員会の情報を読み込んでいます。"),
+      load: () => listLegislatorQuestionTopicRankings(id, signal),
+      show: (data) => {
+        topics.innerHTML = topicRankingList(data);
+      }
+    }),
+    loadInto(questions, {
+      signal,
+      loadingHtml: inlineLoading("質疑の内容を読み込んでいます。"),
+      load: () => listLegislatorQuestions(id, { signal }),
+      show: (data) => {
+        questions.innerHTML = questionList(data);
+        page.querySelector("[data-question-count]").textContent = questionCountLabel(data.items.length, data.count);
+        bindQuestionLoadMore(id, signal);
+      }
+    })
+  ]);
+}
+
+function profileSections(item) {
+  const profileSource = item.profile_source_url || item.birth_date_source_url || item.election_count_source_url || item.career_source_url;
+  return `
     <section class="detail-hero">
       <section class="hud-panel profile-header">
         <h1>${escapeHtml(item.name_kanji)} ${houseLabel(item.house)}議員</h1>
@@ -685,30 +738,7 @@ async function renderDetail() {
       <div class="panel-title">CAREER LOG</div>
       <p>${escapeHtml(item.career_summary || "公式プロフィールから経歴を取得でき次第、ここに表示します。")}</p>
     </section>
-    <section class="hud-panel topic-ranking-data">
-      <div class="question-header">
-        <div>
-          <div class="panel-title">COMMITTEE CONTRIBUTION</div>
-          <h2>質疑回数が多い委員会</h2>
-        </div>
-        <span>2023年以降</span>
-      </div>
-      ${topicRankingList(topicRankings)}
-    </section>
-    <section class="hud-panel question-data">
-      <div class="question-header">
-        <div>
-          <div class="panel-title">KOKKAI QUESTIONS</div>
-          <h2>質疑の詳細</h2>
-        </div>
-        <span data-question-count>${questionCountLabel(questions.items.length, questions.count)}</span>
-      </div>
-      ${questionList(questions)}
-    </section>
   `;
-  document.querySelector("[data-back]").addEventListener("click", () => history.back());
-  bindOpenDetails();
-  bindQuestionLoadMore(state.id);
 }
 
 function topicRankingList(data) {
@@ -763,7 +793,7 @@ function questionCountLabel(loaded, total) {
   return `${loaded} / ${total}件`;
 }
 
-function bindQuestionLoadMore(legislatorId) {
+function bindQuestionLoadMore(legislatorId, signal) {
   const button = document.querySelector("[data-load-questions]");
   if (!button) return;
   button.addEventListener("click", async () => {
@@ -772,7 +802,18 @@ function bindQuestionLoadMore(legislatorId) {
     const loaded = Number(button.dataset.loaded || list?.querySelectorAll(".question-item").length || 0);
     button.disabled = true;
     button.textContent = "読み込み中";
-    const next = await listLegislatorQuestions(legislatorId, { offset: loaded });
+    document.querySelector("[data-more-error]")?.remove();
+    let next;
+    try {
+      next = await listLegislatorQuestions(legislatorId, { offset: loaded, signal });
+    } catch (error) {
+      if (signal.aborted) return;
+      button.insertAdjacentHTML("beforebegin", `<p class="more-error" role="alert" data-more-error>${escapeHtml(errorMessage(error))}</p>`);
+      button.disabled = false;
+      button.textContent = "再試行";
+      return;
+    }
+    if (signal.aborted) return;
     if (!next.items.length || !list) {
       button.remove();
       return;
@@ -961,29 +1002,34 @@ function renderPrivacy() {
   `;
 }
 
-function commandSearch(q, filters, parties, districts) {
+function commandSearch() {
   return `
     <section class="hud-panel command-search">
       <div class="panel-title">政治家を探す</div>
       <div class="search-row">
-        <input id="command-q" value="${escapeHtml(q)}" placeholder="氏名・よみ・政党・選挙区で検索" aria-label="氏名・よみ・政党・選挙区で検索" />
-        <button class="primary-button" id="command-submit">検索</button>
+        <input id="command-q" placeholder="氏名・よみ・政党・選挙区で検索" aria-label="氏名・よみ・政党・選挙区で検索" />
+        <button class="primary-button" type="button" data-command-submit>検索</button>
       </div>
-      ${searchFilterControls("command", filters, parties, districts)}
+      ${searchFilterControls("command")}
+      <button class="primary-button command-submit-bottom" type="button" data-command-submit>この条件で検索</button>
     </section>
   `;
 }
 
 function bindCommandSearch() {
-  const input = document.querySelector("#command-q");
-  if (!input) return;
   const panel = document.querySelector(".command-search");
-  const submit = () => navigate({ view: "search", q: input.value, ...collectSearchFilters(panel) });
+  const input = panel.querySelector("#command-q");
+  const submit = () => navigate({ view: "search", q: input.value.trim(), ...collectSearchFilters(panel) });
   input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") submit();
+    if (isEnter(event)) submit();
   });
-  document.querySelector("#command-submit").addEventListener("click", submit);
-  bindSearchFilterChips(".command-search");
+  panel.querySelectorAll("[data-command-submit]").forEach((button) => button.addEventListener("click", submit));
+  bindSearchFilterChips(".command-search", submit);
+}
+
+// 日本語の変換を確定するEnterでは検索しない。
+function isEnter(event) {
+  return event.key === "Enter" && !event.isComposing && event.keyCode !== 229;
 }
 
 function quickSearchPanel() {
@@ -1018,9 +1064,7 @@ function bindQuickSearch() {
   });
 }
 
-function searchFilterControls(prefix, filters, parties, districts) {
-  const selectedParties = filters.parties || [];
-  const selectedDistricts = filters.districts || [];
+function searchFilterControls(prefix, filters = {}) {
   return `
     <div class="advanced-search-grid">
       <fieldset class="filter-group filter-group-house">
@@ -1031,149 +1075,258 @@ function searchFilterControls(prefix, filters, parties, districts) {
         <legend>比例</legend>
         ${proportionalSegmented(filters.proportional || "all")}
       </fieldset>
-      ${rangeGroup(`${prefix}-age`, "年齢", ageMinOptions, ageMaxOptions, filters.ageMin, filters.ageMax, "歳", "歳")}
-      ${rangeGroup(`${prefix}-election`, "当選回数", electionCountOptions, electionCountOptions, filters.electionMin, filters.electionMax, "回", "回")}
-      ${rangeGroup(`${prefix}-question`, "国会審議における近年の質疑回数", questionCountOptions, questionCountOptions, filters.questionMin, filters.questionMax, "回", "回")}
+      ${suggestionGroup(prefix, "party", "政党", filters.parties, "例：自民、立憲")}
+      ${suggestionGroup(prefix, "district", "選挙区", filters.districts, "例：東京、岡山1")}
+      ${rangeGroup(`${prefix}-age`, "年齢", filters.ageMin, filters.ageMax, "歳")}
+      ${rangeGroup(`${prefix}-election`, "当選回数", filters.electionMin, filters.electionMax, "回")}
+      ${rangeGroup(`${prefix}-question`, "国会審議における近年の質疑回数", filters.questionMin, filters.questionMax, "回")}
       <fieldset class="filter-group">
         <legend>2023年以降の政府役職</legend>
         ${governmentRoleSegmented(filters.governmentRole || "all")}
       </fieldset>
-      ${suggestionGroup(`${prefix}-party`, "政党", parties.map((item) => item.name), selectedParties, "政党名を入力")}
-      ${suggestionGroup(`${prefix}-district`, "選挙区", districts.map((item) => item.name), selectedDistricts, "選挙区を入力")}
     </div>
   `;
 }
 
-function suggestionGroup(name, label, values, selectedValues, placeholder) {
-  const uniqueValues = [...new Set(values.filter(Boolean))].sort((a, b) => a.localeCompare(b, "ja"));
+function suggestionGroup(prefix, kind, label, selectedValues = [], placeholder) {
+  const listId = `${prefix}-${kind}-options`;
   return `
-    <fieldset class="filter-group filter-group-wide" data-suggest-group="${escapeHtml(name)}">
+    <fieldset class="filter-group" data-suggest-kind="${kind}">
       <legend>${escapeHtml(label)}</legend>
-      <div class="suggest-row">
-        <input type="text" list="${escapeHtml(name)}-options" data-suggest-input="${escapeHtml(name)}" placeholder="${escapeHtml(placeholder)}" />
-        <button class="secondary-button" type="button" data-add-suggestion="${escapeHtml(name)}">追加</button>
-        <datalist id="${escapeHtml(name)}-options">
-          ${uniqueValues.map((value) => `<option value="${escapeHtml(value)}"></option>`).join("")}
-        </datalist>
+      <div class="suggest-box">
+        <input type="text" role="combobox" autocomplete="off" aria-autocomplete="list" aria-expanded="false" aria-controls="${listId}" aria-label="${escapeHtml(label)}を入力" placeholder="${escapeHtml(placeholder)}" />
+        <div class="suggest-popup" hidden>
+          <div class="suggest-list" id="${listId}" role="listbox" aria-label="${escapeHtml(label)}の候補"></div>
+          <p class="suggest-note" role="status"></p>
+        </div>
       </div>
-      <div class="selected-token-list" data-selected-tokens="${escapeHtml(name)}">
-        ${(selectedValues || [])
-          .map((value) => `
-            <button class="selected-token" type="button" data-token-value="${escapeHtml(value)}" aria-label="${escapeHtml(value)}を削除">
-              ${escapeHtml(value)} <span>×</span>
-            </button>
-          `)
-          .join("")}
-      </div>
+      <div class="selected-token-list">${selectedValues.map(tokenButton).join("")}</div>
     </fieldset>
   `;
 }
 
-function rangeGroup(name, label, minValues, maxValues, activeMin, activeMax, minSuffix, maxSuffix) {
+function tokenButton(value) {
+  return `<button class="selected-token" type="button" data-token-value="${escapeHtml(value)}" aria-label="${escapeHtml(tokenLabel(value))}を削除">${escapeHtml(tokenLabel(value))} <span aria-hidden="true">×</span></button>`;
+}
+
+function isPartialToken(value) {
+  return value.endsWith(PARTIAL_MARK);
+}
+
+function tokenText(value) {
+  return isPartialToken(value) ? value.slice(0, -PARTIAL_MARK.length) : value;
+}
+
+function tokenLabel(value) {
+  return isPartialToken(value) ? `「${tokenText(value)}」を含む` : value;
+}
+
+function normalizeText(value) {
+  return String(value || "").normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+}
+
+// 登録名は「岡山1」のように「区」が付かないため、「岡山1区」と入力しても一致するようにそろえる。
+function normalizeDistrict(value) {
+  return normalizeText(value).replace(/\d$/, "$&区");
+}
+
+function rangeGroup(name, label, activeMin = "", activeMax = "", unit) {
+  const field = (edge, value, placeholder, edgeLabel) => `
+    <label class="range-field">
+      <input type="text" inputmode="numeric" autocomplete="off" data-range-${edge}="${escapeHtml(name)}" value="${escapeHtml(value)}" placeholder="${placeholder}" aria-label="${escapeHtml(label)}の${edgeLabel}" />
+      <span>${unit}${edgeLabel === "下限" ? "以上" : "以下"}</span>
+    </label>`;
   return `
     <fieldset class="filter-group">
       <legend>${escapeHtml(label)}</legend>
       <div class="range-row">
-        <select data-range-min="${escapeHtml(name)}">
-          <option value="">下限なし</option>
-          ${minValues
-            .map((value) => `<option value="${value}" ${String(value) === String(activeMin || "") ? "selected" : ""}>${value}${escapeHtml(minSuffix)}</option>`)
-            .join("")}
-        </select>
-        <select data-range-max="${escapeHtml(name)}">
-          <option value="">上限なし</option>
-          ${maxValues
-            .map((value) => `<option value="${value}" ${String(value) === String(activeMax || "") ? "selected" : ""}>${value}${escapeHtml(maxSuffix)}</option>`)
-            .join("")}
-        </select>
+        ${field("min", activeMin, "下限なし", "下限")}
+        ${field("max", activeMax, "上限なし", "上限")}
       </div>
     </fieldset>
   `;
 }
 
 function collectSearchFilters(container) {
+  const [ageMin, ageMax] = rangeValues(container, "age");
+  const [electionMin, electionMax] = rangeValues(container, "election");
+  const [questionMin, questionMax] = rangeValues(container, "question");
   return {
-    house: container?.querySelector("[data-house].is-active")?.dataset.house || "all",
-    proportional: container?.querySelector("[data-proportional].is-active")?.dataset.proportional || "all",
+    house: activeHouse(container),
+    proportional: container.querySelector("[data-proportional].is-active")?.dataset.proportional || "all",
     parties: selectedTokenValues(container, "party"),
     districts: selectedTokenValues(container, "district"),
-    ageMin: rangeValue(container, "age", "min"),
-    ageMax: rangeValue(container, "age", "max"),
-    electionMin: rangeValue(container, "election", "min"),
-    electionMax: rangeValue(container, "election", "max"),
-    questionMin: rangeValue(container, "question", "min"),
-    questionMax: rangeValue(container, "question", "max"),
-    governmentRole: container?.querySelector("[data-government-role].is-active")?.dataset.governmentRole || "all"
+    ageMin,
+    ageMax,
+    electionMin,
+    electionMax,
+    questionMin,
+    questionMax,
+    governmentRole: container.querySelector("[data-government-role].is-active")?.dataset.governmentRole || "all"
   };
 }
 
-function selectedTokenValues(container, suffix) {
-  if (!container) return [];
-  return [...container.querySelectorAll(`[data-selected-tokens$="-${suffix}"] [data-token-value]`)].map((token) => token.dataset.tokenValue);
+function activeHouse(container) {
+  return container.querySelector("[data-house].is-active")?.dataset.house || "all";
 }
 
-function rangeValue(container, suffix, edge) {
-  return container?.querySelector(`[data-range-${edge}$="-${suffix}"]`)?.value || "";
+function selectedTokenValues(container, kind) {
+  const group = container.querySelector(`[data-suggest-kind="${kind}"]`);
+  const values = [...group.querySelectorAll("[data-token-value]")].map((token) => token.dataset.tokenValue);
+  // 候補を選ばずに検索した場合も、入力中の文字を条件に含める。
+  const typed = typedToken(kind, group.querySelector("input").value, activeHouse(container));
+  return typed ? [...values, typed] : values;
 }
 
-function bindSearchFilterChips(selector) {
+function rangeValues(container, suffix) {
+  const [min, max] = ["min", "max"].map((edge) => parseRangeValue(container.querySelector(`[data-range-${edge}$="-${suffix}"]`).value));
+  return min !== "" && max !== "" && Number(min) > Number(max) ? [max, min] : [min, max];
+}
+
+function parseRangeValue(value) {
+  const digits = value.normalize("NFKC").match(/\d+/)?.[0];
+  return digits ? String(Math.min(Number(digits), 999)) : "";
+}
+
+function findSuggestions(kind, text, house) {
+  const query = normalizeText(text);
+  const found = new Map();
+  for (const item of filterOptions[kind] || []) {
+    if (!item.name || (kind === "district" && house !== "all" && item.house !== house)) continue;
+    const names = kind === "party" ? [item.name, item.name_short, shortPartyName(item.name)].map(normalizeText) : [normalizeDistrict(item.name)];
+    if (names.some((name) => name.includes(query))) found.set(item.name, item);
+  }
+  const items = [...found.values()];
+  return kind === "district" ? items.sort((a, b) => a.name.localeCompare(b.name, "ja", { numeric: true })) : items;
+}
+
+function typedToken(kind, value, house) {
+  const text = value.normalize("NFKC").replace(/[,*]/g, "").trim();
+  if (!text) return "";
+  const matches = findSuggestions(kind, text, house);
+  return matches.length === 1 ? matches[0].name : `${text}${PARTIAL_MARK}`;
+}
+
+function bindSearchFilterChips(selector, submit) {
   const container = document.querySelector(selector);
   if (!container) return;
-  container.querySelectorAll("[data-house]").forEach((button) => {
-    button.addEventListener("click", () => {
-      container.querySelectorAll("[data-house]").forEach((item) => item.classList.remove("is-active"));
-      button.classList.add("is-active");
+  for (const attribute of ["data-house", "data-proportional", "data-government-role"]) {
+    const buttons = container.querySelectorAll(`[${attribute}]`);
+    buttons.forEach((button) => {
+      button.addEventListener("click", () => {
+        buttons.forEach((item) => item.classList.toggle("is-active", item === button));
+      });
     });
-  });
-  container.querySelectorAll("[data-proportional]").forEach((button) => {
-    button.addEventListener("click", () => {
-      container.querySelectorAll("[data-proportional]").forEach((item) => item.classList.remove("is-active"));
-      button.classList.add("is-active");
+  }
+  container.querySelectorAll("[data-range-min], [data-range-max]").forEach((input) => {
+    input.addEventListener("change", () => {
+      input.value = parseRangeValue(input.value);
     });
-  });
-  container.querySelectorAll("[data-government-role]").forEach((button) => {
-    button.addEventListener("click", () => {
-      container.querySelectorAll("[data-government-role]").forEach((item) => item.classList.remove("is-active"));
-      button.classList.add("is-active");
-    });
-  });
-  container.querySelectorAll("[data-add-suggestion]").forEach((button) => {
-    button.addEventListener("click", () => addSuggestedToken(container, button.dataset.addSuggestion));
-  });
-  container.querySelectorAll("[data-suggest-input]").forEach((input) => {
     input.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        addSuggestedToken(container, input.dataset.suggestInput);
-      }
+      if (isEnter(event)) submit();
     });
   });
-  container.querySelectorAll("[data-token-value]").forEach((button) => {
-    button.addEventListener("click", () => button.remove());
-  });
+  container.querySelectorAll("[data-suggest-kind]").forEach((group) => bindSuggestionGroup(container, group, submit));
 }
 
-function addSuggestedToken(container, groupName) {
-  const input = container.querySelector(`[data-suggest-input="${groupName}"]`);
-  const list = container.querySelector(`[data-selected-tokens="${groupName}"]`);
-  if (!input || !list) return;
-  const typedValue = input.value.trim();
-  if (!typedValue) return;
-  const optionValues = [...container.querySelectorAll(`datalist[id="${groupName}-options"] option`)].map((option) => option.value);
-  const value = optionValues.find((option) => option === typedValue) || optionValues.find((option) => option.includes(typedValue));
-  if (!value || [...list.querySelectorAll("[data-token-value]")].some((token) => token.dataset.tokenValue === value)) {
+function bindSuggestionGroup(container, group, submit) {
+  const kind = group.dataset.suggestKind;
+  const input = group.querySelector("input");
+  const popup = group.querySelector(".suggest-popup");
+  const list = group.querySelector(".suggest-list");
+  const note = group.querySelector(".suggest-note");
+  const tokens = group.querySelector(".selected-token-list");
+  let activeIndex = -1;
+
+  const hasToken = (value) => [...tokens.children].some((token) => token.dataset.tokenValue === value);
+  const setActive = (index) => {
+    activeIndex = index;
+    [...list.children].forEach((option, optionIndex) => {
+      option.classList.toggle("is-active", optionIndex === index);
+      option.setAttribute("aria-selected", String(optionIndex === index));
+    });
+    const active = list.children[index];
+    if (active) {
+      input.setAttribute("aria-activedescendant", active.id);
+      active.scrollIntoView({ block: "nearest" });
+    } else {
+      input.removeAttribute("aria-activedescendant");
+    }
+  };
+  const close = () => {
+    popup.hidden = true;
+    input.setAttribute("aria-expanded", "false");
+    setActive(-1);
+  };
+  const open = () => {
+    const text = input.value.normalize("NFKC").trim();
+    const matches = findSuggestions(kind, text, activeHouse(container));
+    const shown = matches.filter((item) => !hasToken(item.name)).slice(0, MAX_SUGGESTIONS);
+    const choices = shown.map((item) => ({
+      value: item.name,
+      label: item.name,
+      hint: kind === "district" ? houseLabel(item.house) : item.name_short && item.name_short !== item.name ? item.name_short : ""
+    }));
+    if (text && matches.length > 1) {
+      choices.unshift({ value: typedToken(kind, text, activeHouse(container)), label: `「${text}」を含むすべて`, hint: `${matches.length}件` });
+    }
+    list.innerHTML = choices
+      .map(
+        (choice, index) =>
+          `<div class="suggest-option" role="option" aria-selected="false" id="${list.id}-${index}" data-value="${escapeHtml(choice.value)}"><span>${escapeHtml(choice.label)}</span><small>${escapeHtml(choice.hint)}</small></div>`
+      )
+      .join("");
+    if (filterOptions[kind] === null) note.textContent = "候補を読み込んでいます。入力した文字のまま検索もできます。";
+    else if (filterOptions[kind] === false) note.textContent = "候補を表示できません。入力した文字のまま検索できます。";
+    else if (!matches.length) note.textContent = "一致する候補がありません。";
+    else if (matches.length > MAX_SUGGESTIONS) note.textContent = "続きは、文字を入力すると絞り込めます。";
+    else note.textContent = "";
+    popup.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+    setActive(-1);
+  };
+  const add = (value) => {
+    if (value && !hasToken(value)) tokens.insertAdjacentHTML("beforeend", tokenButton(value));
     input.value = "";
-    return;
-  }
-  const button = document.createElement("button");
-  button.className = "selected-token";
-  button.type = "button";
-  button.dataset.tokenValue = value;
-  button.setAttribute("aria-label", `${value}を削除`);
-  button.innerHTML = `${escapeHtml(value)} <span>×</span>`;
-  button.addEventListener("click", () => button.remove());
-  list.append(button);
-  input.value = "";
+    close();
+  };
+
+  input.addEventListener("focus", open);
+  input.addEventListener("click", open);
+  input.addEventListener("input", open);
+  input.addEventListener("blur", close);
+  group.addEventListener("optionschange", () => {
+    if (!popup.hidden) open();
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (popup.hidden) open();
+      const count = list.children.length;
+      if (!count) return;
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      setActive(activeIndex < 0 ? (step > 0 ? 0 : count - 1) : (activeIndex + step + count) % count);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      const active = list.children[activeIndex];
+      if (active) add(active.dataset.value);
+      else if (input.value.trim()) add(typedToken(kind, input.value, activeHouse(container)));
+      else submit();
+    } else if (event.key === "Escape") {
+      close();
+    } else if (event.key === "Backspace" && !input.value) {
+      tokens.lastElementChild?.remove();
+      open();
+    }
+  });
+  // 候補を押したときに入力欄からフォーカスが外れ、一覧が先に閉じるのを防ぐ。
+  popup.addEventListener("mousedown", (event) => event.preventDefault());
+  list.addEventListener("click", (event) => {
+    const option = event.target.closest("[data-value]");
+    if (option) add(option.dataset.value);
+  });
+  tokens.addEventListener("click", (event) => event.target.closest("[data-token-value]")?.remove());
 }
 
 function segmented(activeHouse) {
@@ -1264,44 +1417,6 @@ function thresholdLine(ratio, className, label) {
     <line x1="${inner.x}" y1="${inner.y}" x2="${outer.x}" y2="${outer.y}" class="${className}"></line>
     <text x="${text.x}" y="${text.y}" text-anchor="start" class="gauge-label supermajority-label">${escapeHtml(label)}</text>
   `;
-}
-
-function buildGaugeData(title, members, parties) {
-  const partyMap = new Map(parties.map((party) => [party.name, party]));
-  const counts = new Map();
-  for (const member of members) {
-    const name = member.party_name || "その他";
-    counts.set(name, (counts.get(name) || 0) + 1);
-  }
-  const segments = [...counts.entries()]
-    .map(([label, seats]) => {
-      const party = partyMap.get(label);
-      return {
-        label,
-        seats,
-        alignment: party?.alignment || (label === "無所属" ? "other" : "opposition"),
-        alignmentRank: party?.alignment_rank ?? 999,
-        memberCount: party?.alignment_rank_member_count ?? seats
-      };
-    })
-    .sort((a, b) => {
-      const groupOrder = { ruling: 0, opposition: 1, other: 2 };
-      const groupDiff = groupOrder[a.alignment] - groupOrder[b.alignment];
-      if (groupDiff) return groupDiff;
-      const rankDiff = a.alignmentRank - b.alignmentRank;
-      if (rankDiff) return rankDiff;
-      return b.seats - a.seats || a.label.localeCompare(b.label, "ja");
-    })
-    .map((segment, index) => ({
-      ...segment,
-      color: segment.alignment === "other" ? "#65708A" : gaugeColors[index % gaugeColors.length]
-    }));
-  return {
-    title,
-    totalSeats: members.length,
-    rulingSeats: segments.filter((segment) => segment.alignment === "ruling").reduce((sum, segment) => sum + segment.seats, 0),
-    segments
-  };
 }
 
 function rosterTable(items) {
@@ -1521,26 +1636,24 @@ function ageOnDate(birth, today) {
 }
 
 function matchesAdvancedFilters(item, filters) {
-  if (filters.parties?.length && !filters.parties.includes(item.party_name)) return false;
-  if (filters.districts?.length && !filters.districts.includes(item.district_name)) return false;
+  const partyNames = [item.party_name, item.party_short, shortPartyName(item.party_name || "")];
+  if (filters.parties.length && !filters.parties.some((token) => matchesToken(token, partyNames))) return false;
+  if (filters.districts.length && !filters.districts.some((token) => matchesToken(token, [item.district_name], normalizeDistrict))) return false;
   if (!matchesElectionRange(item, filters.electionMin, filters.electionMax)) return false;
   if (!matchesAgeRange(item, filters.ageMin, filters.ageMax)) return false;
   if (filters.proportional && filters.proportional !== "all" && !matchesProportionalFilter(item, filters.proportional)) return false;
   return true;
 }
 
-function matchesGovernmentRoleFilter(item, governmentRole) {
-  const hasGovernmentRole = Boolean(item.has_executive_government_experience);
-  if (!governmentRole || governmentRole === "all") return true;
-  if (governmentRole === "has") return hasGovernmentRole;
-  if (governmentRole === "none") return !hasGovernmentRole;
-  return Boolean(item[`has_${governmentRole}_experience`]);
+function matchesToken(token, names, normalize = normalizeText) {
+  if (!isPartialToken(token)) return names[0] === token;
+  const text = normalizeText(tokenText(token));
+  return names.some((name) => normalize(name).includes(text));
 }
 
 function matchesProportionalFilter(item, proportional) {
-  const isProportional = [item.district_type, item.election_type, item.district_name, item.block_name]
-    .filter(Boolean)
-    .some((value) => String(value).includes("比例"));
+  // 衆議院の比例は選挙区名が「東京」「近畿」などで「比例」の文字を含まないため、区分で判定する。
+  const isProportional = item.district_type === "proportional";
   return proportional === "proportional" ? isProportional : !isProportional;
 }
 
