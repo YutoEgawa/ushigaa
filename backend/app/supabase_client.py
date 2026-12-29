@@ -7,7 +7,7 @@ if TYPE_CHECKING:
     from app.config import Settings
 
 
-LEGISLATOR_SELECT = ",".join(
+LEGACY_SELECT = ",".join(
     [
         "id",
         "name_kanji",
@@ -36,6 +36,8 @@ LEGISLATOR_SELECT = ",".join(
     ]
 )
 
+LEGISLATOR_SELECT = LEGACY_SELECT + ",caucus_name,party_checked_at,government_role,diet_role,party_role,term_start,term_end"
+
 
 class SupabaseClient:
     def __init__(self, settings: Settings):
@@ -55,6 +57,15 @@ class SupabaseClient:
                 headers={**self.headers, "Prefer": "count=exact"},
                 params=params,
             )
+            # DB移行前も従来の一覧と絞り込みを使えるようにする。
+            if (response.status_code == 400 and path == "active_legislators" and params
+                    and params.get("select") == LEGISLATOR_SELECT
+                    and response.json().get("code") == "42703"):
+                response = await client.get(
+                    f"{self.settings.rest_url}/active_legislators",
+                    headers={**self.headers, "Prefer": "count=exact"},
+                    params={**params, "select": LEGACY_SELECT},
+                )
             response.raise_for_status()
             return response.json(), parse_content_range_count(response.headers.get("content-range"))
 
@@ -82,7 +93,7 @@ def build_legislator_params(
 ) -> dict[str, str | int]:
     params: dict[str, str | int] = {
         "select": LEGISLATOR_SELECT,
-        "order": "name_kana.asc",
+        "order": "name_kana.asc,id.asc",
         "limit": limit,
         "offset": offset,
     }

@@ -1,0 +1,41 @@
+name: Member review
+on:
+  pull_request:
+  schedule:
+    # 05:00 JST on Jan 1, Apr 1, Jul 1 and Oct 1.
+    - cron: "0 20 31 3,12 *"
+    - cron: "0 20 30 6,9 *"
+  workflow_dispatch:
+    inputs:
+      cabinet:
+        description: "首相官邸の内閣番号。auto は最新を選択"
+        default: "auto"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency: member-review-${{ github.ref }}
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e '.[dev]'
+      - run: python -B -m pytest -q -p no:cacheprovider
+      - run: node --check frontend/src/app.js
+      - run: npm run build
+      - name: Compare public rosters without writing to the database
+        if: github.event_name != 'pull_request'
+        env:
+          CABINET: ${{ inputs.cabinet || 'auto' }}
+        run: python -B -m scripts.review_members --cabinet "$CABINET" --out review.json
+      - uses: actions/upload-artifact@v4
+        if: success() && github.event_name != 'pull_request'
+        with:
+          name: member-review
+          path: review.json
+          retention-days: 30

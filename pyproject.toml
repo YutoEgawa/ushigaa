@@ -13,6 +13,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0.0",
+  "lxml>=5,<7",
 ]
 
 [tool.pytest.ini_options]

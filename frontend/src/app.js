@@ -717,14 +717,18 @@ function profileSections(item) {
       <section class="hud-panel source-panel">
         <div class="panel-title">DATA SOURCE</div>
         <h2>${sourceLabel(item.profile_source_type, item.house)}</h2>
-        <p>最終確認日: ${escapeHtml(item.profile_source_checked_at || "未取得")}</p>
+        <p>プロフィール確認日: ${escapeHtml(item.profile_source_checked_at || "未取得")}</p>
         ${profileSource ? `<a class="text-button" href="${escapeHtml(profileSource)}" target="_blank" rel="noreferrer">出典を開く</a>` : ""}
       </section>
     </section>
     <section class="hud-panel basic-data">
       <div class="panel-title">BASIC DATA</div>
       <dl>
-        ${dataRow("所属政党・会派", item.party_name || "未設定")}
+        ${dataRow(item.caucus_name || item.party_checked_at ? "所属政党" : "所属政党・会派", item.party_name || "未確認")}
+        ${item.caucus_name ? dataRow("所属会派", item.caucus_name) : ""}
+        ${item.government_role ? dataRow("政府役職", item.government_role) : ""}
+        ${item.diet_role ? dataRow("国会役職", item.diet_role) : ""}
+        ${item.party_role ? dataRow("政党役職", item.party_role) : ""}
         ${dataRow("選挙区", item.district_name || "未設定")}
         ${dataRow("区分", districtTypeLabel(item.district_type))}
         ${dataRow("当選年", item.election_year || "未設定")}
@@ -1422,14 +1426,14 @@ function thresholdLine(ratio, className, label) {
 function rosterTable(items) {
   return `
     <div class="roster-table" role="table" aria-label="議員一覧">
-      <div class="table-row table-head" role="row"><span>氏名</span><span>院</span><span>政党・会派</span><span>選挙区</span><span></span></div>
+      <div class="table-row table-head" role="row"><span>氏名</span><span>院</span><span>${items.some(item => item.caucus_name) ? "所属政党 / 会派" : "政党・会派"}</span><span>選挙区</span><span></span></div>
       ${items
         .map(
           (item) => `
         <div class="table-row" role="row">
           <span class="name-cell">${escapeHtml(item.name_kanji)}</span>
           <span>${houseLabel(item.house)}</span>
-          <span>${escapeHtml(item.party_short || item.party_name || "未設定")}</span>
+          <span>${escapeHtml(item.party_short || item.party_name || "未確認")}${item.caucus_name ? `<small class="caucus-label">会派　${escapeHtml(item.caucus_name)}</small>` : ""}</span>
           <span>${escapeHtml(item.district_name || "未設定")}</span>
           <button class="text-button" data-open="${item.id}">詳細</button>
         </div>
@@ -1446,10 +1450,15 @@ function rosterCard(item) {
       <div>
         <h3>${escapeHtml(item.name_kanji)}</h3>
         <p>${metaLine(item)}</p>
+        ${caucusLabel(item)}
       </div>
       <button class="text-button" data-open="${item.id}">詳細</button>
     </article>
   `;
+}
+
+function caucusLabel(item) {
+  return item.caucus_name ? `<small class="caucus-label">会派　${escapeHtml(item.caucus_name)}</small>` : "";
 }
 
 function featuredFreshmenCards(items) {
@@ -1463,6 +1472,7 @@ function featuredFreshmenCards(items) {
         <h3>${escapeHtml(item.name_kanji)}</h3>
         <p class="kana">${escapeHtml(item.name_kana || "")}</p>
         <p>${metaLine(item)}</p>
+        ${caucusLabel(item)}
         <span class="freshman-reason">${escapeHtml(formatElectionCount(item))}</span>
         <button class="text-button" data-open="${item.id}">詳細</button>
       </article>
