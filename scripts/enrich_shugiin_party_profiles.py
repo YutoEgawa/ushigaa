@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import csv
 import json
 import argparse
 import re
 import time
+from functools import lru_cache
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -26,7 +28,7 @@ OUT_UNRESOLVED = OUT_DIR / "shugiin_party_profile_unresolved.json"
 
 DDG_URL = "https://duckduckgo.com/html/?q={query}"
 JIMIN_MEMBER_JSON = "https://www.jimin.jp/member/data/member.json"
-ISHIN_SHUGIIN_URL = "https://o-ishin.jp/member/shugiin/"
+ISHIN_SHUGIIN_URL = "https://o-ishin.jp/member/"
 KOKUMIN_MEMBER_URL = "https://new-kokumin.jp/member"
 SANSEITO_MEMBER_JSON = "https://sanseito.jp/nppoj/wp-content/themes/wp_310/member_for_newpage.json?20260503"
 SANSEITO_CANDIDATE_JSON = "https://sanseito.jp/2020/wp-content/themes/twentynineteen/member.json?20260413"
@@ -138,18 +140,46 @@ def is_official_party_url(url: str, allowed_domains: list[str]) -> bool:
     return any(host == domain or host.endswith("." + domain) for domain in allowed_domains)
 
 
-def page_contains_name(text: str, name: str, kana: str | None = None) -> bool:
-    compact_text = re.sub(r"\s+", "", text)
-    compact_name = normalize_name(name)
-    compact_kana = normalize_name(kana or "")
-    if compact_name in compact_text or bool(compact_kana and compact_kana in compact_text):
+def profile_heading_matches(doc, member: dict[str, str]) -> bool:
+    """Only accept a full name in a profile heading or the title's name field."""
+    name = normalize_name(member["name_kanji"])
+    titles = doc.xpath("//title/text()")
+    if not name or len(titles) > 1:
+        return False
+    title = re.split(r"[｜|／:：]", titles[0], maxsplit=1)[0] if titles else ""
+    headings = [normalize_name(h.text_content()) for h in doc.xpath("//h1")]
+    headings = [h for h in headings if h]
+    return bool((normalize_name(title) == name and (not headings or headings == [name]))
+                or (not title and headings == [name]))
+
+
+@lru_cache(maxsize=1)
+def ishin_aliases():
+    with Path(__file__).with_name("member_aliases.csv").open(encoding="utf-8", newline="") as fp:
+        return [row for row in csv.DictReader(fp)
+                if row["house"] == "shugiin" and row["party"] == "日本維新の会"]
+
+
+def ishin_identity_matches(container, heading, member: dict[str, str]) -> bool:
+    # The same identity fields appear in the roster card and on the detail page.
+    name = normalize_name(member["name_kanji"])
+    kana = normalize_name(member.get("name_kana") or "")
+    district = member.get("district_name")
+    if not name or not kana or not district or member.get("house", "shugiin") != "shugiin":
+        return False
+    if member.get("district_type") == "proportional" and member.get("block_name") == district:
+        district = f"比例（{district}ブロック）"
+    listed = normalize_name("".join(heading.xpath("./text()")))
+    readings = [normalize_name(v.text_content()) for v in heading.xpath("./span")]
+    chambers = [clean_text(v.text_content()) for v in container.find_class("member_label02")]
+    areas = [clean_text(v.text_content()) for v in container.find_class("member_label04")]
+    if readings != [kana] or chambers != ["衆議院議員"] or len(areas) != 1:
+        return False
+    if listed == name and areas[0].removesuffix("区") == district:
         return True
-    name_parts = name.split()
-    kana_parts = (kana or "").split()
-    if len(name_parts) >= 2 and len(kana_parts) >= 2:
-        mixed = normalize_name(name_parts[0] + kana_parts[-1])
-        return mixed in compact_text
-    return False
+    # A proportional winner's party page may show the single-seat constituency.
+    return any((r["name"], r["kana"], r["district"], r["listed_name"], r["listed_kana"], r["party_area"])
+               == (name, kana, district, listed, kana, areas[0]) for r in ishin_aliases())
 
 
 def career_from_lines(lines: list[str]) -> str | None:
@@ -213,14 +243,25 @@ def career_from_lines(lines: list[str]) -> str | None:
 
 def parse_party_profile(url: str, body: bytes, member: dict[str, str], party_name: str) -> PartyProfileEnrichment | None:
     doc = html.fromstring(body)
-    lines = [clean_text(line) for line in doc.text_content().splitlines()]
-    lines = [line for line in lines if line]
-    full_text = clean_text(" ".join(lines))
-    if not page_contains_name(full_text, member["name_kanji"], member.get("name_kana")):
-        return None
-
-    birth = labeled_birth_date(lines) or parse_birth_date(full_text)
-    career_summary = career_from_lines(lines)
+    if party_name == "日本維新の会" or domain_of(url) == "o-ishin.jp":
+        headings = doc.find_class("membername")
+        profiles = doc.find_class("member_profile")
+        if len(headings) != 1 or len(profiles) != 1 or not ishin_identity_matches(doc, headings[0], member):
+            return None
+        fields = {}
+        for row in profiles[0].xpath(".//tr[th and td]"):
+            label = clean_text(row.find("th").text_content())
+            if label in fields:
+                return None
+            fields[label] = clean_text(" ".join(row.find("td").itertext()))
+        birth = parse_birth_date(fields.get("生年月日", ""), allow_unlabeled=True)
+        career_summary = fields.get("経歴") or None
+    else:
+        if not profile_heading_matches(doc, member):
+            return None
+        lines = [clean_text(line) for line in doc.text_content().splitlines() if line.strip()]
+        birth = labeled_birth_date(lines) or parse_birth_date(clean_text(" ".join(lines)))
+        career_summary = career_from_lines(lines)
     if not birth and not career_summary:
         return None
 
@@ -242,8 +283,7 @@ def parse_party_profile(url: str, body: bytes, member: dict[str, str], party_nam
 
 def parse_craj_profile(url: str, body: bytes, member: dict[str, str]) -> PartyProfileEnrichment | None:
     doc = html.fromstring(body)
-    full_text = clean_text(doc.text_content())
-    if not page_contains_name(full_text, member["name_kanji"], member.get("name_kana")):
+    if not profile_heading_matches(doc, member):
         return None
 
     table_values: dict[str, str] = {}
@@ -308,6 +348,11 @@ def candidate_queries(member: dict[str, str]) -> list[tuple[str, list[str]]]:
 
 
 def find_enrichment(member: dict[str, str], *, search_fallback: bool = True) -> tuple[PartyProfileEnrichment | None, list[str]]:
+    if canonical_party_name(member["party_name"]) == "日本維新の会":
+        urls = ishin_profile_urls(member)
+        if len(urls) != 1:
+            return None, urls
+        return page_enrichment_from_urls(member, urls, "日本維新の会"), urls
     if member["party_name"] == "自由民主党":
         url = jimin_profile_url(member)
         if url:
@@ -351,8 +396,6 @@ def find_enrichment(member: dict[str, str], *, search_fallback: bool = True) -> 
 
 def direct_party_enrichment(member: dict[str, str]) -> PartyProfileEnrichment | None:
     party = canonical_party_name(member["party_name"])
-    if party == "日本維新の会":
-        return page_enrichment_from_urls(member, ishin_profile_urls(), "日本維新の会")
     if party == "国民民主党":
         return page_enrichment_from_urls(member, kokumin_profile_urls(), "国民民主党")
     if party == "参政党":
@@ -378,20 +421,18 @@ def page_enrichment_from_urls(member: dict[str, str], urls: list[str], party_nam
     return None
 
 
-_ISHIN_PROFILE_URLS: list[str] | None = None
-
-
-def ishin_profile_urls() -> list[str]:
-    global _ISHIN_PROFILE_URLS
-    if _ISHIN_PROFILE_URLS is None:
-        doc = html.fromstring(fetch(ISHIN_SHUGIIN_URL))
-        urls: list[str] = []
-        for href in doc.xpath('//a[contains(@href, "/member/detail/")]/@href'):
+def ishin_profile_urls(member: dict[str, str]) -> list[str]:
+    doc = html.fromstring(fetch(ISHIN_SHUGIIN_URL))
+    urls = set()
+    for heading in doc.xpath("//dt[span]"):
+        cards = heading.xpath("ancestor::div[1]")
+        if not cards or not ishin_identity_matches(cards[0], heading, member):
+            continue
+        for href in cards[0].xpath("./a/@href"):
             url = urljoin(ISHIN_SHUGIIN_URL, href)
-            if url not in urls:
-                urls.append(url)
-        _ISHIN_PROFILE_URLS = urls
-    return _ISHIN_PROFILE_URLS
+            if re.fullmatch(r"https://o-ishin[.]jp/member/detail/[^/?#]+[.]html", url):
+                urls.add(url)
+    return sorted(urls)
 
 
 _KOKUMIN_PROFILE_URLS: dict[str, str] | None = None
@@ -615,7 +656,10 @@ from (
 )
 where l.house = 'shugiin'
   and l.name_kanji = v.name_kanji
-  and l.name_kana = v.name_kana;
+  and l.name_kana = v.name_kana
+  and (l.profile_source_type is distinct from 'diet_official'
+       or (l.birth_date is null and l.career_summary is null))
+  and (l.profile_source_checked_at is null or l.profile_source_checked_at <= v.profile_source_checked_at::date);
 """
 
 
