@@ -34,8 +34,6 @@ Figma案をベースにした静的SPAです。依存パッケージなしで動
 - App: `http://127.0.0.1:5173/`
 - API: `http://127.0.0.1:8000/v1`
 
-バックエンド未起動時は、画面確認用のフォールバックデータを表示します。
-
 本番公開時は `frontend/config.js` の `window.USHIGA_API_BASE` が `https://api.ushigaa.com/v1` を向くようにします。
 ローカル開発時は `frontend/config.local.example.js` の値を参考に `frontend/config.js` を一時的に戻します。
 
