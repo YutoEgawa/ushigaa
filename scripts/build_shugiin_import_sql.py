@@ -7,8 +7,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from lxml import html
-
 
 BASE_URL = "https://www.shugiin.go.jp/internet/itdb_annai.nsf/html/statics/syu"
 OUT_DIR = Path("data")
@@ -57,11 +55,13 @@ def normalize_district(raw: str) -> tuple[str, str, str | None]:
     raw = clean_text(raw)
     if raw.startswith("（比）"):
         name = raw.replace("（比）", "", 1)
-        return name, "proportional", name
+        return f"比例（{name}ブロック）", "proportional", name
     return raw, "single", None
 
 
 def parse_members() -> list[ShugiinMember]:
+    from lxml import html
+
     members: list[ShugiinMember] = []
     for page_index in range(1, 11):
         doc = html.fromstring(fetch_page(page_index))
