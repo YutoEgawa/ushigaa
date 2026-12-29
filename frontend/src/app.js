@@ -759,21 +759,18 @@ function careerContent(item) {
 }
 
 function careerGroup({ label, items, events }) {
-  const dated = events.filter((event) => event.when);
-  const undated = events.filter((event) => !event.when);
   const list = (texts) => `<ul class="career-list">${texts.map((text) => `<li>${escapeHtml(text)}</li>`).join("")}</ul>`;
   return `
     <div class="career-group">
       ${label ? `<h3>${escapeHtml(label)}</h3>` : ""}
       ${items.length ? list(items) : ""}
       ${
-        dated.length
-          ? `<dl class="career-timeline">${dated
-              .map(({ when, text }) => `<div><dt>${escapeHtml(when)}</dt><dd>${escapeHtml(text)}</dd></div>`)
+        events.length
+          ? `<dl class="career-timeline">${events
+              .map(({ when, text }) => `<div><dt>${escapeHtml(when || "時期不明")}</dt><dd>${escapeHtml(text)}</dd></div>`)
               .join("")}</dl>`
           : ""
       }
-      ${undated.length ? `<p class="detail-note">就任時期未確認（順不同）</p>${list(undated.map(({ text }) => text))}` : ""}
     </div>
   `;
 }

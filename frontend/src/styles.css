@@ -1238,13 +1238,8 @@ textarea:focus {
   line-height: 1.5;
 }
 
-.career-group h3 + .career-list,
-.career-group .detail-note + .career-list {
+.career-group h3 + .career-list {
   margin-top: 8px;
-}
-
-.career-group .detail-note {
-  margin-top: 12px;
 }
 
 .career-timeline {
