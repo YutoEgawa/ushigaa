@@ -192,6 +192,16 @@ function splitHeaded(text) {
   return groups.filter((group) => group.items.length);
 }
 
+const ERA_START = { 令和: 2018, 平成: 1988, 昭和: 1925 };
+
+// 年表を古い順に並べるための数値。時期不明は最後に置き、同じ値どうしは元の順のままにする。
+function eventOrder({ when }) {
+  const match = when.match(/^(令和|平成|昭和)?(\d+|元)年(?:(\d+)月)?$/);
+  if (!match) return Number.MAX_SAFE_INTEGER;
+  const year = (ERA_START[match[1]] || 0) + (match[2] === "元" ? 1 : Number(match[2]));
+  return year * 100 + Number(match[3] || 0);
+}
+
 // 経歴を [{ label, items, events }] に分ける。events は年表として見せる項目で、when が空なら時期不明。
 export function careerGroups(value) {
   const text = String(value || "").trim();
@@ -201,14 +211,15 @@ export function careerGroups(value) {
     const matches = items.map((item) => item.match(EVENT));
     const isTimeline = headed ? /政治|活動/.test(label) : matches.filter(Boolean).length > items.length / 2;
     if (!isTimeline) return { label, items, events: [] };
+    const events = items.flatMap((item, index) => {
+      if (matches[index]) return [{ when: matches[index][1], text: matches[index][2] }];
+      return headed ? [{ when: "", text: item.replace(/^時期未確認\s*/, "") }] : [];
+    });
     return {
       label,
       // 見出しのない経歴では、年のない項目を時期不明と決めつけず、そのまま並べる。
       items: headed ? [] : items.filter((_, index) => !matches[index]),
-      events: items.flatMap((item, index) => {
-        if (matches[index]) return [{ when: matches[index][1], text: matches[index][2] }];
-        return headed ? [{ when: "", text: item.replace(/^時期未確認\s*/, "") }] : [];
-      })
+      events: headed ? events.sort((x, y) => eventOrder(x) - eventOrder(y)) : events
     };
   });
 }
