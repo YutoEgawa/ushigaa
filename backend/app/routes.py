@@ -200,6 +200,7 @@ async def load_question_counts(supabase: SupabaseClient) -> dict[str, int]:
             "kokkai_question_groups",
             {
                 "select": "legislator_id",
+                "order": "id.asc",
                 "limit": limit,
                 "offset": offset,
             },
@@ -248,7 +249,7 @@ async def load_topic_question_counts(
         rows = await load_all_rows(
             supabase,
             "kokkai_question_topic_counts",
-            {"select": "legislator_id,meeting_topic,question_count"},
+            {"select": "legislator_id,meeting_topic,question_count", "order": "legislator_id.asc,meeting_topic.asc"},
         )
         for row in rows:
             legislator_id = row.get("legislator_id")
@@ -269,6 +270,7 @@ async def load_topic_question_counts(
         "kokkai_question_group_rows",
         {
             "select": "legislator_id,meeting_topic",
+            "order": "id.asc",
             "date": f"gte.{from_date.isoformat()}",
         },
     )
@@ -379,7 +381,7 @@ async def list_legislator_questions(
             ),
             "legislator_id": f"eq.{legislator_id}",
             "date": f"gte.{from_date.isoformat()}",
-            "order": "date.desc,name_of_meeting.asc",
+            "order": "date.desc,name_of_meeting.asc,id.asc",
             "limit": limit,
             "offset": offset,
         },
