@@ -1,9 +1,9 @@
-name: Weekly Kokkai Import
+name: Monthly Kokkai Import
 
 on:
   schedule:
-    # Mondays 03:00 JST.
-    - cron: "0 18 * * 0"
+    # Day 2 at 03:00 JST is day 1 at 18:00 UTC.
+    - cron: "0 18 1 * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -36,7 +36,7 @@ jobs:
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
     concurrency:
-      group: kokkai-weekly-import
+      group: kokkai-monthly-import
       cancel-in-progress: false
 
     steps:

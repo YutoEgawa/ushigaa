@@ -215,7 +215,12 @@ def latest_import_from_date(client: SupabaseRest, lookback_days: int, today: dat
     # Replay from the previous successful run's normal window. Never advance
     # based on a meeting row alone, or perpetually reuse a one-off backfill.
     start = min(today, last) - timedelta(days=lookback_days)
-    if (today - last).days > 14:
+    # Compare monthly due dates (JST, day 2), not elapsed days. A delayed
+    # run in the next month is normal. Replay the prior range if a slot was missed.
+    def scheduled_month(day: date) -> int:
+        return day.year * 12 + day.month - int(day.day < 2)
+
+    if scheduled_month(today) - scheduled_month(last) >= 2:
         start = min(start, parse_date(markers[0]["from_date"]))
     return max(parse_date(FROM_DATE), start).isoformat()
 
@@ -474,9 +479,13 @@ def main() -> int:
     today = datetime.now(JST).date()
     start = latest_import_from_date(client, args.lookback_days, today)
     if args.from_date:
-        if not args.dry_run and parse_date(args.from_date) > parse_date(start):
-            raise InvalidImport("cannot skip unprocessed dates")
-        start = parse_date(args.from_date).isoformat()
+        requested = parse_date(args.from_date)
+        if requested > parse_date(start):
+            if not args.dry_run:
+                raise InvalidImport("cannot skip unprocessed dates")
+            print(f"::warning::試算のみ。指定した開始日では書き込めません。"
+                  f"未処理分を含めるには {start} 以前を指定してください。", flush=True)
+        start = requested.isoformat()
     print("stage=roster", flush=True)
     legislators = active_legislators(client, args.limit or None)
     report = import_delta(client, legislators, start, today.isoformat(), args.sleep, args.dry_run)
