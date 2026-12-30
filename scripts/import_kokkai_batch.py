@@ -5,7 +5,6 @@ import http.client
 import json
 import os
 import re
-import socket
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -16,9 +15,9 @@ from urllib.request import Request, urlopen
 
 
 FROM_DATE = "2023-01-01"
-KOKKAI_API = "https://kokkai.ndl.go.jp/api/speech"
-KOKKAI_API_USER_AGENT = "curl/8.7.1"
-KOKKAI_PAGE_SIZE = 20
+JST = timezone(timedelta(hours=9))
+DEFAULT_LOOKBACK = 180
+KOKKAI_API_USER_AGENT = "ushigaa/1.0 (+https://ushigaa.com)"
 OUT_PATH = Path("data/kokkai_import_last_batch.json")
 
 
@@ -88,6 +87,45 @@ def meeting_topic(name_of_meeting: str) -> str:
     return "調査会"
 
 
+class InvalidImport(ValueError):
+    """Only fixed, data-free validation messages belong in this exception."""
+
+
+def failure_kind(exc):
+    if isinstance(exc, InvalidImport):
+        return str(exc)
+    if isinstance(exc, HTTPError):
+        code = ""
+        try:
+            value = json.loads(exc.read(4096)).get("code")
+            if isinstance(value, str) and re.fullmatch(r"PGRST[0-9]{3}|[0-9A-Z]{5}", value):
+                code = f" code={value}"
+        except Exception:
+            pass
+        return f"HTTP {exc.code}{code}"
+    if isinstance(exc, URLError):
+        return "URLError " + type(exc.reason).__name__
+    return type(exc).__name__
+
+
+def request_json(request, timeout, *, database=False):
+    for attempt in range(1, 5):
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                body = response.read()
+                return json.loads(body) if body else []
+        except HTTPError as exc:
+            if not 500 <= exc.code < 600 or attempt == 4:
+                raise
+            reason = f"HTTP {exc.code}"
+        except (OSError, http.client.IncompleteRead) as exc:
+            if attempt == 4:
+                raise
+            reason = failure_kind(exc)
+        print(f"retry {'database' if database else 'official'} attempt={attempt} {reason}", flush=True)
+        time.sleep(5 * 2 ** (attempt - 1))
+
+
 class SupabaseRest:
     def __init__(self) -> None:
         supabase_url = os.environ.get("SUPABASE_URL")
@@ -95,22 +133,21 @@ class SupabaseRest:
         service_role_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
         anon_key = os.environ.get("SUPABASE_ANON_KEY")
         if not supabase_url:
-            raise RuntimeError("SUPABASE_URL is required.")
+            raise InvalidImport("missing database endpoint")
         if os.environ.get("GITHUB_ACTIONS") == "true" and not (secret_key or service_role_key):
-            raise RuntimeError("SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY is required for GitHub Actions imports.")
+            raise InvalidImport("missing database credentials")
         key = secret_key or service_role_key or anon_key
         if not key:
-            raise RuntimeError("SUPABASE_SECRET_KEY, SUPABASE_SERVICE_ROLE_KEY, or SUPABASE_ANON_KEY is required.")
+            raise InvalidImport("missing database credentials")
         self.url = supabase_url.rstrip("/")
         self.key = key
 
     @property
     def read_headers(self) -> dict[str, str]:
-        return {
-            "apikey": self.key,
-            "Authorization": f"Bearer {self.key}",
-            "Accept": "application/json",
-        }
+        headers = {"apikey": self.key, "Accept": "application/json"}
+        if not self.key.startswith(("sb_secret_", "sb_publishable_")):
+            headers["Authorization"] = f"Bearer {self.key}"
+        return headers
 
     @property
     def write_headers(self) -> dict[str, str]:
@@ -121,23 +158,7 @@ class SupabaseRest:
 
     def get(self, path: str, params: dict[str, str]) -> list[dict[str, Any]]:
         request = Request(f"{self.url}/rest/v1/{path}?{urlencode(params)}", headers=self.read_headers)
-        last_error: Exception | None = None
-        for attempt in range(1, 5):
-            try:
-                with urlopen(request, timeout=30) as response:
-                    return json.loads(response.read().decode("utf-8"))
-            except (
-                http.client.IncompleteRead,
-                http.client.RemoteDisconnected,
-                TimeoutError,
-                socket.timeout,
-            ) as exc:
-                last_error = exc
-                if attempt == 4:
-                    break
-                time.sleep(min(2**attempt, 10))
-        assert last_error is not None
-        raise last_error
+        return request_json(request, 30, database=True)
 
     def post(
         self,
@@ -158,78 +179,16 @@ class SupabaseRest:
                 "Prefer": f"resolution={resolution},return=representation",
             },
         )
-        last_error: Exception | None = None
-        for attempt in range(1, 5):
-            try:
-                with urlopen(request, timeout=60) as response:
-                    body = response.read().decode("utf-8")
-                    return json.loads(body) if body else []
-            except HTTPError as exc:
-                print(f"POST error {path} {exc.code}: {exc.read().decode('utf-8')}")
-                raise
-            except (
-                http.client.IncompleteRead,
-                http.client.RemoteDisconnected,
-                TimeoutError,
-                socket.timeout,
-            ) as exc:
-                last_error = exc
-                if attempt == 4:
-                    break
-                time.sleep(min(2**attempt, 10))
-        assert last_error is not None
-        raise last_error
+        return request_json(request, 60, database=True)
 
 
 def parse_date(value: str) -> date:
     return datetime.strptime(value, "%Y-%m-%d").date()
 
 
-def fetch_json(url: str, attempts: int = 4) -> dict[str, Any]:
+def fetch_json(url: str) -> dict[str, Any]:
     request = Request(url, headers={"User-Agent": KOKKAI_API_USER_AGENT, "Accept": "application/json"})
-    last_error: Exception | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            with urlopen(request, timeout=30) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            if exc.code not in {429, 500, 502, 503, 504}:
-                raise
-            last_error = exc
-            if attempt == attempts:
-                break
-            time.sleep(min(2**attempt, 10))
-        except (
-            http.client.IncompleteRead,
-            http.client.RemoteDisconnected,
-            URLError,
-            TimeoutError,
-            socket.timeout,
-        ) as exc:
-            last_error = exc
-            if attempt == attempts:
-                break
-            time.sleep(min(2**attempt, 10))
-    assert last_error is not None
-    raise last_error
-
-
-def next_legislators(client: SupabaseRest, limit: int) -> list[dict[str, Any]]:
-    legislators = client.get(
-        "legislators",
-        {
-            "select": "id,name_kanji,name_kana,house",
-            "status": "eq.active",
-            "order": "name_kana.asc",
-            "limit": "1000",
-        },
-    )
-    statuses = client.get(
-        "kokkai_legislator_import_status",
-        {"select": "legislator_id", "limit": "1000"},
-    )
-    done = {row["legislator_id"] for row in statuses}
-    return [row for row in legislators if row["id"] not in done][:limit]
+    return request_json(request, 60)
 
 
 def active_legislators(client: SupabaseRest, limit: int | None = None) -> list[dict[str, Any]]:
@@ -242,55 +201,107 @@ def active_legislators(client: SupabaseRest, limit: int | None = None) -> list[d
     return client.get("legislators", params)
 
 
-def latest_import_from_date(client: SupabaseRest, lookback_days: int) -> str:
-    rows = client.get(
-        "kokkai_meetings",
-        {"select": "date", "order": "date.desc", "limit": "1"},
-    )
-    if not rows or not rows[0].get("date"):
+def latest_import_from_date(client: SupabaseRest, lookback_days: int, today: date) -> str:
+    if lookback_days < 0:
+        raise InvalidImport("negative lookback")
+    print("stage=last successful import", flush=True)
+    markers = client.get("kokkai_legislator_import_status", {
+        "select": "checked_at,from_date", "status": "eq.success",
+        "order": "checked_at.desc", "limit": "1",
+    })
+    if not markers:
         return FROM_DATE
-    latest_date = parse_date(rows[0]["date"])
-    from_date = max(parse_date(FROM_DATE), latest_date - timedelta(days=lookback_days))
-    return from_date.isoformat()
+    last = datetime.fromisoformat(markers[0]["checked_at"]).astimezone(JST).date()
+    # Replay from the previous successful run's normal window. Never advance
+    # based on a meeting row alone, or perpetually reuse a one-off backfill.
+    start = min(today, last) - timedelta(days=lookback_days)
+    if (today - last).days > 14:
+        start = min(start, parse_date(markers[0]["from_date"]))
+    return max(parse_date(FROM_DATE), start).isoformat()
 
 
-def fetch_question_records(
-    legislator: dict[str, Any],
-    from_date: str,
-    sleep_seconds: float,
-    page_size: int = KOKKAI_PAGE_SIZE,
-) -> list[dict[str, Any]]:
-    search_speaker = normalize_name(legislator["name_kanji"])
-    records: list[dict[str, Any]] = []
-    start_record = 1
+def fetch_meeting_records(legislators, from_date, until, sleep_seconds=5):
+    """Read complete meetings once, matching only unique current members of the same house."""
+    members = {}
+    for row in legislators:
+        house = {"shugiin": "衆議院", "sangiin": "参議院"}[row["house"]]
+        key = house, normalize_name(row["name_kanji"])
+        if not key[1] or key in members:
+            raise InvalidImport("ambiguous legislator")
+        members[key] = row["id"]
+    if not members or parse_date(from_date) > parse_date(until):
+        raise InvalidImport("invalid roster or date range")
+    expected = None
+    seen = set()
+    records = []
     while True:
-        url = f"{KOKKAI_API}?" + urlencode(
-            {
-                "speaker": search_speaker,
-                "from": from_date,
-                "startRecord": str(start_record),
-                "maximumRecords": str(page_size),
-                "recordPacking": "json",
-            }
-        )
-        data = fetch_json(url)
-        page = data.get("speechRecord") or []
-        for record in page:
-            if normalize_name(record.get("speaker")) != search_speaker:
-                continue
-            if not house_matches(legislator.get("house"), record.get("nameOfHouse")):
-                continue
-            if record.get("speakerPosition") is not None:
-                continue
-            if not clean(record.get("speech")):
-                continue
-            records.append({**record, "_legislator_id": legislator["id"]})
-        next_record = data.get("nextRecordPosition")
-        if not next_record or not page:
-            break
-        start_record = int(next_record)
-        time.sleep(sleep_seconds)
-    return records
+        params = {"from": from_date, "until": until, "maximumRecords": 10,
+                  "startRecord": len(seen) + 1, "recordPacking": "json"}
+        if seen:
+            time.sleep(max(5, sleep_seconds))
+        print(f"stage=official startRecord={len(seen) + 1}", flush=True)
+        data = fetch_json("https://kokkai.ndl.go.jp/api/meeting?" + urlencode(params))
+        total = int(data["numberOfRecords"])
+        if expected is None:
+            expected = total
+        page = data.get("meetingRecord") or []
+        if total != expected or (not page and total != 0):
+            raise InvalidImport("inconsistent meeting count")
+        for meeting in page:
+            issue = meeting["issueID"]
+            if not issue or issue in seen or not from_date <= meeting["date"] <= until:
+                raise InvalidImport("invalid meeting")
+            seen.add(issue)
+            for speech in meeting["speechRecord"]:
+                member_id = members.get((meeting["nameOfHouse"], normalize_name(speech.get("speaker"))))
+                if not member_id or speech.get("speakerPosition") is not None or not clean(speech.get("speech")):
+                    continue
+                if not speech.get("speechID"):
+                    raise InvalidImport("missing speech ID")
+                records.append({**speech, "_legislator_id": member_id, "issueID": issue,
+                                "nameOfHouse": meeting["nameOfHouse"], "date": meeting["date"],
+                                "nameOfMeeting": meeting["nameOfMeeting"]})
+        if len(seen) == expected:
+            if len(dedupe_records(records)) != len(records):
+                raise InvalidImport("duplicate speech ID")
+            return records
+        if len(seen) > expected or data.get("nextRecordPosition") != len(seen) + 1:
+            raise InvalidImport("incomplete meeting list")
+
+
+def import_delta(client, legislators, from_date, until, sleep_seconds, dry_run):
+    records = fetch_meeting_records(legislators, from_date, until, sleep_seconds)
+    if not records:
+        print("stage=verify empty range", flush=True)
+        existing = client.get("kokkai_meetings", {
+            "select": "id", "and": f"(date.gte.{from_date},date.lte.{until})", "limit": "1",
+        })
+        if existing:
+            raise InvalidImport("no eligible speeches for populated range")
+    meetings = {r["issueID"]: r["issueID"] for r in records}
+    groups = build_question_groups(records, meetings)
+    counts = {m["id"]: [0, 0] for m in legislators}
+    for row in records:
+        counts[row["_legislator_id"]][0] += 1
+    for group in groups:
+        counts[group["legislator_id"]][1] += 1
+    print(f"range={from_date}..{until} members={len(counts)} meetings={len(meetings)} "
+          f"speeches={len(records)} groups={len(groups)} dry_run={dry_run}", flush=True)
+    if not dry_run:
+        saved = import_records(client, records)
+        if saved != (len(meetings), len(records), len(groups)):
+            raise InvalidImport("incomplete import")
+        now = datetime.now(timezone.utc).isoformat()
+        status = [dict(legislator_id=member_id, from_date=from_date, checked_at=now,
+                       speech_count=speech_count, group_count=group_count,
+                       status="success", error_message=None, updated_at=now)
+                  for member_id, (speech_count, group_count) in counts.items()]
+        print("stage=save status batch=1", flush=True)
+        client.post("kokkai_legislator_import_status", status, "legislator_id", resolution="merge-duplicates")
+    return {"mode": "delta", "from_date": from_date, "until": until, "dry_run": dry_run,
+            "meetings": len(meetings), "speeches_prepared": len(records), "groups_prepared": len(groups),
+            "error_count": 0, "members": [dict(legislator_id=m["id"], name_kanji=m["name_kanji"],
+            speech_count=counts[m["id"]][0], group_count=counts[m["id"]][1]) for m in legislators]}
 
 
 def build_question_groups(records: list[dict[str, Any]], meeting_map: dict[str, str]) -> list[dict[str, Any]]:
@@ -361,6 +372,7 @@ def import_records(client: SupabaseRest, records: list[dict[str, Any]]) -> tuple
 
     meetings = list(meetings_by_issue.values())
     for index in range(0, len(meetings), 100):
+        print(f"stage=save meetings batch={index // 100 + 1}", flush=True)
         client.post(
             "kokkai_meetings",
             meetings[index : index + 100],
@@ -371,6 +383,7 @@ def import_records(client: SupabaseRest, records: list[dict[str, Any]]) -> tuple
     meeting_map: dict[str, str] = {}
     issue_ids = list(meetings_by_issue)
     for index in range(0, len(issue_ids), 80):
+        print(f"stage=lookup meetings batch={index // 80 + 1}", flush=True)
         batch = issue_ids[index : index + 80]
         rows = client.get(
             "kokkai_meetings",
@@ -382,6 +395,8 @@ def import_records(client: SupabaseRest, records: list[dict[str, Any]]) -> tuple
         )
         meeting_map.update({row["source_issue_id"]: row["id"] for row in rows})
 
+    if set(meeting_map) != set(issue_ids):
+        raise InvalidImport("incomplete meeting map")
     groups = build_question_groups(records, meeting_map)
     speeches = []
     for record in records:
@@ -404,6 +419,7 @@ def import_records(client: SupabaseRest, records: list[dict[str, Any]]) -> tuple
             }
         )
     for index in range(0, len(speeches), 50):
+        print(f"stage=save speeches batch={index // 50 + 1}", flush=True)
         client.post(
             "kokkai_speeches",
             speeches[index : index + 50],
@@ -411,6 +427,7 @@ def import_records(client: SupabaseRest, records: list[dict[str, Any]]) -> tuple
             resolution="merge-duplicates",
         )
     for index in range(0, len(groups), 50):
+        print(f"stage=save groups batch={index // 50 + 1}", flush=True)
         client.post(
             "kokkai_question_groups",
             groups[index : index + 50],
@@ -433,127 +450,45 @@ def dedupe_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return deduped
 
 
-def update_import_status(
-    client: SupabaseRest,
-    legislator: dict[str, Any],
-    from_date: str,
-    *,
-    speech_count: int,
-    group_count: int,
-    status: str,
-    error_message: str | None = None,
-) -> None:
-    now = datetime.now(timezone.utc).isoformat()
-    client.post(
-        "kokkai_legislator_import_status",
-        [
-            {
-                "legislator_id": legislator["id"],
-                "from_date": from_date,
-                "checked_at": now,
-                "speech_count": speech_count,
-                "group_count": group_count,
-                "status": status,
-                "error_message": error_message,
-                "updated_at": now,
-            }
-        ],
-        "legislator_id",
-        resolution="merge-duplicates",
-    )
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Import Kokkai question candidates.")
-    parser.add_argument("--mode", choices=("next", "delta"), default="next")
-    parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--mode", choices=("delta",), default="delta")
+    parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--from-date")
-    parser.add_argument("--lookback-days", type=int, default=14)
-    parser.add_argument("--page-size", type=int, default=KOKKAI_PAGE_SIZE)
-    parser.add_argument("--sleep", type=float, default=0.2)
+    parser.add_argument("--lookback-days", type=int, default=DEFAULT_LOOKBACK)
+    parser.add_argument("--sleep", type=float, default=5)
+    parser.add_argument("--dry-run", action="store_true", help="Read without database writes")
     parser.add_argument("--out", type=Path, default=OUT_PATH)
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    if args.limit < 0 or (args.limit and not args.dry_run):
+        raise InvalidImport("partial delta requires dry run")
+    if not args.dry_run and args.lookback_days < DEFAULT_LOOKBACK:
+        raise InvalidImport("short lookback requires dry run")
+    print("stage=configuration", flush=True)
     load_dotenv()
     client = SupabaseRest()
-    from_date = args.from_date or (latest_import_from_date(client, args.lookback_days) if args.mode == "delta" else FROM_DATE)
-    legislators = active_legislators(client, args.limit if args.limit > 0 else None) if args.mode == "delta" else next_legislators(client, args.limit)
-    print("mode=", args.mode)
-    print("from_date=", from_date)
-    print("batch_legislators=", len(legislators), [row["name_kanji"] for row in legislators])
-
-    all_records: list[dict[str, Any]] = []
-    per_member = []
-    error_count = 0
-    for legislator in legislators:
-        try:
-            records = fetch_question_records(legislator, from_date, args.sleep, args.page_size)
-            all_records.extend(records)
-            group_count = len({(record["_legislator_id"], clean(record.get("issueID")), clean(record.get("speaker"))) for record in records})
-            update_import_status(
-                client,
-                legislator,
-                from_date,
-                speech_count=len(records),
-                group_count=group_count,
-                status="success",
-            )
-            error_message = None
-        except Exception as exc:
-            records = []
-            group_count = 0
-            error_count += 1
-            error_message = str(exc)
-            update_import_status(
-                client,
-                legislator,
-                from_date,
-                speech_count=0,
-                group_count=0,
-                status="error",
-                error_message=error_message,
-            )
-        per_member.append(
-            {
-                "legislator_id": legislator["id"],
-                "name_kanji": legislator["name_kanji"],
-                "speech_count": len(records),
-                "group_count": group_count,
-                "error_message": error_message,
-            }
-        )
-        print(legislator["name_kanji"], len(records), error_message or "")
-
-    meeting_count, speech_count, group_count = import_records(client, all_records)
-    report = {
-        "mode": args.mode,
-        "from_date": from_date,
-        "lookback_days": args.lookback_days,
-        "page_size": args.page_size,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "members": per_member,
-        "total_records": len(all_records),
-        "meetings": meeting_count,
-        "speeches_prepared": speech_count,
-        "groups_prepared": group_count,
-        "error_count": error_count,
-    }
+    today = datetime.now(JST).date()
+    start = latest_import_from_date(client, args.lookback_days, today)
+    if args.from_date:
+        if not args.dry_run and parse_date(args.from_date) > parse_date(start):
+            raise InvalidImport("cannot skip unprocessed dates")
+        start = parse_date(args.from_date).isoformat()
+    print("stage=roster", flush=True)
+    legislators = active_legislators(client, args.limit or None)
+    report = import_delta(client, legislators, start, today.isoformat(), args.sleep, args.dry_run)
+    print("stage=report", flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("total_records=", len(all_records))
-    print("meetings=", meeting_count)
-    print("speeches_prepared=", speech_count)
-    print("groups_prepared=", group_count)
-    print("error_count=", error_count)
-    print("report=", args.out)
-    if error_count:
-        print(f"failed_legislators={error_count}", flush=True)
-        return 1
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"::error::Kokkai import stopped: {failure_kind(exc)}", flush=True)
+        raise SystemExit(1) from None
