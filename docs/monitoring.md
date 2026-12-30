@@ -3,9 +3,9 @@
 ## 導入
 
 1. UptimeRobot 等にサイトのトップページ（固有の表示文字列も確認）、API の /v1/health を各5分、/v1/health/db を15分間隔で登録する。HTTP 200 を期待し、API では status が ok かも確認する。利用プランで設定できる間隔を確認する。連続2回失敗で障害、正常化で復旧メールを運用担当に送る。通知先の認証を済ませる。
-2. Healthchecks.io に読み取り用とバックアップ用の独立したチェックを作る。各周期24時間、猶予2時間。障害と復旧のメールを有効にする。各チェックの通常の ping URL を末尾のスラッシュなしで、それぞれ db-keepalive と db-backup の HEARTBEAT に登録する。失敗時には [/fail](https://healthchecks.io/docs/signaling_failures/) を付ける。初回の成功を両方確認する。
+2. Healthchecks.io の読み取り用チェックは周期24時間、猶予2時間とする。障害・復旧メールを有効にし、ping URL を db-keepalive の HEARTBEAT に登録する。バックアップは[Macでの取得と復元](db-backup.md)で照合する。R2 のジョブや通知は使わない。再開には証明書・監視・復元の再対応が必要。
 3. GitHub Environment db-keepalive を main 限定にし、SUPABASE_URL と SUPABASE_ANON_KEY を Environment secrets に設定する。公開読み取り用キーを使い、管理用キーは使わない。バックアップ側は[別手順](db-backup.md)に従う。公開リポジトリなので main の変更とワークフローのレビューを保護し、デバッグログは有効にしない。
-4. main で両 workflow を手動実行する。日次読み取りは毎朝08:17 JST、最大3回。現職IDが1件返ることを確認する。スケジュールには遅延があり、公開リポジトリでは60日間活動がないと停止し得る。実行漏れ時は Actions の有効状態、履歴、環境制限、Secrets の期限を確認して手動実行する。無料DBの停止防止は保証されない。
+4. main で db-keepalive のみを手動実行する。日次読み取りは毎朝08:17 JST、最大3回。現職IDが1件返ることを確認する。スケジュールには遅延があり、公開リポジトリでは60日間活動がないと停止し得る。実行漏れ時は Actions の有効状態、履歴、環境制限、Secrets の期限を確認して手動実行する。無料DBの停止防止は保証されない。
 
 ## 切り分けと訓練
 
