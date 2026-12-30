@@ -214,3 +214,134 @@ def test_cli_rejects_unsafe_scope(monkeypatch, args):
     monkeypatch.setattr("sys.argv", ["import", *args])
     with pytest.raises(batch.InvalidImport):
         batch.main()
+
+
+def test_monthly_watermark_advances_across_year_and_late_run():
+    client = Mock()
+    last = date(2026, 12, 2)
+    start = date(2026, 1, 1)
+    for today in (date(2027, 1, 4), date(2027, 2, 2), date(2027, 3, 2), date(2027, 4, 2)):
+        client.get.return_value = [{"checked_at": f"{last}T03:00:00+09:00", "from_date": str(start)}]
+        next_start = date.fromisoformat(batch.latest_import_from_date(client, 180, today))
+        assert next_start == last - timedelta(days=180)
+        assert start < next_start <= last
+        last, start = today, next_start
+
+
+def test_missed_february_replays_january_and_advances_again():
+    client = Mock()
+    marker = {"checked_at": "2027-01-01T18:00:00Z", "from_date": "2026-06-05"}
+    client.get.return_value = [marker]
+    assert batch.latest_import_from_date(client, 180, date(2027, 3, 2)) == "2026-06-05"
+    marker["checked_at"] = "2027-03-02T03:00:00+09:00"
+    assert batch.latest_import_from_date(client, 180, date(2027, 4, 2)) == str(date(2027, 3, 2) - timedelta(days=180))
+
+
+def test_monthly_late_publication_boundary():
+    client = Mock()
+    client.get.return_value = [{"checked_at": "2027-01-01T18:00:00Z", "from_date": "2026-06-05"}]
+    start = batch.latest_import_from_date(client, 180, date(2027, 2, 2))
+    assert date.fromisoformat(start) == date(2027, 2, 2) - timedelta(days=211)
+
+
+def test_monthly_monitor_delays_and_missed_run():
+    from scripts.check_kokkai_schedule import JST, check
+    from datetime import datetime
+
+    run = dict(event="schedule", head_branch="main", created_at="2026-12-01T18:04:00Z",
+               status="completed", conclusion="success")
+    assert check("active", [run], datetime(2027, 1, 1, 12, tzinfo=JST)) == "ok"
+    assert check("active", [run], datetime(2027, 1, 2, 9, tzinfo=JST)) == "waiting"
+    now = datetime(2027, 1, 2, 10, tzinfo=JST)
+    new = dict(run, created_at="2027-01-01T18:01:00Z")
+    assert check("active", [run, dict(new, event="workflow_dispatch")], now) == "missing"
+    assert check("active", [run, new], now) == "ok"
+    assert check("active", [dict(new, conclusion="failure")], now) == "failed"
+    assert check("active", [dict(new, status="in_progress")], now) == "overdue"
+    assert check("disabled_inactivity", [new], now) == "disabled_inactivity"
+    assert check("disabled_manually", [], now) == "disabled_manually"
+
+
+def test_disabled_monitor_never_requests_runs(monkeypatch):
+    from scripts import check_kokkai_schedule as monitor
+
+    api = Mock(return_value={"state": "disabled_inactivity"})
+    monkeypatch.setattr(monitor, "read_api", api)
+    assert monitor.main() == 1
+    api.assert_called_once_with(monitor.WORKFLOW)
+
+
+def test_schedule_matches_second_day_jst():
+    from pathlib import Path
+    from datetime import datetime, timezone
+
+    workflow = Path(".github/workflows/kokkai-weekly-import.yml").read_text()
+    assert 'cron: "0 18 1 * *"' in workflow
+    assert datetime(2027, 1, 1, 18, tzinfo=timezone.utc).astimezone(batch.JST) == datetime(2027, 1, 2, 3, tzinfo=batch.JST)
+
+
+def test_github_utc_time_works_with_legacy_parser(monkeypatch):
+    from datetime import datetime, timezone
+    from scripts import check_kokkai_schedule as monitor
+
+    class LegacyDatetime(datetime):
+        @classmethod
+        def fromisoformat(cls, value):
+            if value.endswith("Z"):
+                raise ValueError("unsupported by Python 3.9")
+            return super().fromisoformat(value)
+
+    monkeypatch.setattr(monitor, "datetime", LegacyDatetime)
+    assert monitor.run_time("2026-12-01T18:03:00Z") == datetime(2026, 12, 1, 18, 3, tzinfo=timezone.utc)
+    assert monitor.run_time("2026-12-02T03:03:00+09:00") == monitor.run_time("2026-12-01T18:03:00Z")
+    run = dict(event="schedule", head_branch="main", created_at="2026-12-01T18:03:00Z",
+               status="completed", conclusion="success")
+    assert monitor.check("active", [run], datetime(2026, 12, 2, 10, tzinfo=monitor.JST)) == "ok"
+
+
+def test_monitor_github_unavailable(monkeypatch, capsys):
+    from scripts import check_kokkai_schedule as monitor
+
+    for responses in ([OSError("private")], [{"state": "active"}, monitor.subprocess.TimeoutExpired("private", 30)]):
+        monkeypatch.setattr(monitor, "read_api", Mock(side_effect=responses))
+        assert monitor.main() == 1
+        assert capsys.readouterr().out.strip() == "Kokkai monthly import: unavailable"
+
+
+@pytest.mark.parametrize("has_marker", [True, False])
+@pytest.mark.parametrize("days_late,dry_run", [(0, False), (1, False), (1, True), (0, True)])
+def test_start_date_write_guard(monkeypatch, capsys, has_marker, days_late, dry_run):
+    from datetime import datetime
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 30, 12, tzinfo=tz)
+
+    monkeypatch.setattr(batch, "datetime", FixedDatetime)
+    client = Mock()
+    marker = {"checked_at": "2026-07-27T04:02:45+09:00", "from_date": "2026-06-18"}
+    client.get.return_value = [marker] if has_marker else []
+    allowed = date(2026, 1, 28) if has_marker else date(2023, 1, 1)
+    requested = str(allowed + timedelta(days=days_late))
+    monkeypatch.setattr("sys.argv", ["import", "--from-date", requested] + (["--dry-run"] if dry_run else []))
+    monkeypatch.setattr(batch, "load_dotenv", Mock())
+    monkeypatch.setattr(batch, "SupabaseRest", lambda: client)
+    monkeypatch.setattr(batch, "active_legislators", Mock(return_value=MEMBERS))
+    importer = Mock(return_value={})
+    monkeypatch.setattr(batch, "import_delta", importer)
+    monkeypatch.setattr(batch.Path, "mkdir", Mock())
+    monkeypatch.setattr(batch.Path, "write_text", Mock())
+    if days_late and not dry_run:
+        with pytest.raises(batch.InvalidImport, match="cannot skip unprocessed dates"):
+            batch.main()
+        importer.assert_not_called()
+    else:
+        assert batch.main() == 0
+        assert importer.call_args.args[2] == requested
+        assert importer.call_args.args[-1] is dry_run
+        output = capsys.readouterr().out
+        assert ("::warning::" in output) == bool(days_late)
+        if days_late:
+            assert str(allowed) in output
+    client.post.assert_not_called()
