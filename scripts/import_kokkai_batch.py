@@ -13,6 +13,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+if __package__:
+    from .kokkai_identity import ReviewRequired, identify, public_id
+else:
+    from kokkai_identity import ReviewRequired, identify, public_id
+
 
 FROM_DATE = "2023-01-01"
 JST = timezone(timedelta(hours=9))
@@ -206,9 +211,14 @@ def latest_import_from_date(client: SupabaseRest, lookback_days: int, today: dat
         raise InvalidImport("negative lookback")
     print("stage=last successful import", flush=True)
     markers = client.get("kokkai_legislator_import_status", {
-        "select": "checked_at,from_date", "status": "eq.success",
-        "order": "checked_at.desc", "limit": "1",
+        "select": "legislator_id,checked_at,from_date,status",
+        "order": "checked_at.desc", "limit": "1000",
     })
+    failed = [row for row in markers if row.get("status") == "error"]
+    # Even a limited dry run must use the full active roster for the retry window.
+    active_ids = {member["id"] for member in active_legislators(client)} if failed else set()
+    retry = [parse_date(row["from_date"]) for row in failed if row["legislator_id"] in active_ids]
+    markers = [row for row in markers if row.get("status", "success") == "success"]
     if not markers:
         return FROM_DATE
     last = datetime.fromisoformat(markers[0]["checked_at"]).astimezone(JST).date()
@@ -222,15 +232,21 @@ def latest_import_from_date(client: SupabaseRest, lookback_days: int, today: dat
 
     if scheduled_month(today) - scheduled_month(last) >= 2:
         start = min(start, parse_date(markers[0]["from_date"]))
-    return max(parse_date(FROM_DATE), start).isoformat()
+    return max(parse_date(FROM_DATE), min([start, *retry])).isoformat()
 
 
-def fetch_meeting_records(legislators, from_date, until, sleep_seconds=5):
-    """Read complete meetings once, matching only unique current members of the same house."""
+def fetch_meeting_records(legislators, from_date, until, sleep_seconds=5, *, unresolved=None):
+    """Resolve namesakes before any batch can be written."""
     members = {}
+    names = set()
+    namesakes = set()
+    pending = {}
     for row in legislators:
         house = {"shugiin": "衆議院", "sangiin": "参議院"}[row["house"]]
         key = house, normalize_name(row["name_kanji"])
+        if key[1] in names:
+            namesakes.add(key[1])
+        names.add(key[1])
         if not key[1] or key in members:
             raise InvalidImport("ambiguous legislator")
         members[key] = row["id"]
@@ -258,15 +274,33 @@ def fetch_meeting_records(legislators, from_date, until, sleep_seconds=5):
                 raise InvalidImport("invalid meeting")
             seen.add(issue)
             for speech in meeting["speechRecord"]:
-                member_id = members.get((meeting["nameOfHouse"], normalize_name(speech.get("speaker"))))
-                if not member_id or speech.get("speakerPosition") is not None or not clean(speech.get("speech")):
+                name = normalize_name(speech.get("speaker"))
+                if name not in names or speech.get("speakerPosition") is not None or not clean(speech.get("speech")):
                     continue
                 if not speech.get("speechID"):
                     raise InvalidImport("missing speech ID")
+                try:
+                    house = identify(name, meeting["nameOfHouse"], issue, speech, namesake=name in namesakes)
+                except ReviewRequired:
+                    pending.setdefault(name, set()).add(public_id(speech))
+                    continue
+                member_id = members.get((house, name))
+                if not member_id:
+                    continue
                 records.append({**speech, "_legislator_id": member_id, "issueID": issue,
                                 "nameOfHouse": meeting["nameOfHouse"], "date": meeting["date"],
                                 "nameOfMeeting": meeting["nameOfMeeting"]})
         if len(seen) == expected:
+            if pending:
+                for name, ids in pending.items():
+                    for sid in sorted(ids):
+                        print(f"::warning::発言者の確認が必要です speechID={sid}", flush=True)
+                if unresolved is None:
+                    raise InvalidImport(f"Unresolved speakers: {len(pending)}")
+                unresolved.update({mid: sorted(pending[name]) for (_, name), mid in members.items()
+                                   if name in pending})
+                # A partial group would overwrite its complete ordered membership.
+                records = [r for r in records if r["_legislator_id"] not in unresolved]
             if len(dedupe_records(records)) != len(records):
                 raise InvalidImport("duplicate speech ID")
             return records
@@ -275,8 +309,9 @@ def fetch_meeting_records(legislators, from_date, until, sleep_seconds=5):
 
 
 def import_delta(client, legislators, from_date, until, sleep_seconds, dry_run):
-    records = fetch_meeting_records(legislators, from_date, until, sleep_seconds)
-    if not records:
+    unresolved = {}
+    records = fetch_meeting_records(legislators, from_date, until, sleep_seconds, unresolved=unresolved)
+    if not records and not unresolved:
         print("stage=verify empty range", flush=True)
         existing = client.get("kokkai_meetings", {
             "select": "id", "and": f"(date.gte.{from_date},date.lte.{until})", "limit": "1",
@@ -299,13 +334,16 @@ def import_delta(client, legislators, from_date, until, sleep_seconds, dry_run):
         now = datetime.now(timezone.utc).isoformat()
         status = [dict(legislator_id=member_id, from_date=from_date, checked_at=now,
                        speech_count=speech_count, group_count=group_count,
-                       status="success", error_message=None, updated_at=now)
+                       status="error" if member_id in unresolved else "success",
+                       error_message=("Review speechID " + ",".join(unresolved[member_id])
+                                      if member_id in unresolved else None), updated_at=now)
                   for member_id, (speech_count, group_count) in counts.items()]
         print("stage=save status batch=1", flush=True)
         client.post("kokkai_legislator_import_status", status, "legislator_id", resolution="merge-duplicates")
     return {"mode": "delta", "from_date": from_date, "until": until, "dry_run": dry_run,
             "meetings": len(meetings), "speeches_prepared": len(records), "groups_prepared": len(groups),
-            "error_count": 0, "members": [dict(legislator_id=m["id"], name_kanji=m["name_kanji"],
+            "error_count": len(unresolved), "review_speech_ids": sorted({sid for ids in unresolved.values() for sid in ids}),
+            "members": [dict(legislator_id=m["id"], name_kanji=m["name_kanji"],
             speech_count=counts[m["id"]][0], group_count=counts[m["id"]][1]) for m in legislators]}
 
 
@@ -492,6 +530,9 @@ def main() -> int:
     print("stage=report", flush=True)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if report.get("error_count"):
+        print("::error::発言者の確認待ちがあります。該当者は次回も同じ期間を再取得します。")
+        return 2
     return 0
 
 

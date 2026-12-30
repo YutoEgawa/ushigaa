@@ -18,7 +18,8 @@ DAY = "2026-07-02"
 
 
 def meeting(issue="a"):
-    speech = dict(speaker="鬼木誠", speakerPosition=None, speechID=issue+"1", speech="質問", speechOrder=1)
+    speech = dict(speaker="鬼木誠", speakerPosition=None, speechID=issue+"1",
+                  speakerGroup="自由民主党・無所属の会", speech="○鬼木委員 自由民主党の鬼木誠です。質問", speechOrder=1)
     return dict(issueID=issue, date=DAY, nameOfHouse="衆議院", nameOfMeeting="本会議",
                 speechRecord=[speech, dict(speech, speakerPosition="大臣"), dict(speech, speaker="別人")])
 

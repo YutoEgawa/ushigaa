@@ -13,6 +13,11 @@ from typing import Any
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+if __package__:
+    from .kokkai_identity import HOUSES, ReviewRequired, identify, public_id
+else:
+    from kokkai_identity import HOUSES, ReviewRequired, identify, public_id
+
 
 KOKKAI_API_URL = "https://kokkai.ndl.go.jp/api/speech"
 DEFAULT_FROM_DATE = "2023-01-01"
@@ -153,8 +158,11 @@ def fetch_question_records(
     page_size: int,
     max_pages: int | None,
     sleep_seconds: float,
+    namesakes: set[str],
+    pending: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     search_speaker = normalize_name(legislator.name_kanji)
+    unresolved = set()
     records: list[dict[str, Any]] = []
     start_record = 1
     page_count = 0
@@ -170,7 +178,14 @@ def fetch_question_records(
                 continue
             if not clean_text(record.get("speech")):
                 continue
-            records.append({**record, "_legislator_id": legislator.id})
+            try:
+                owner = identify(search_speaker, record.get("nameOfHouse"), record.get("issueID") or "",
+                                 record, namesake=search_speaker in namesakes)
+            except ReviewRequired:
+                unresolved.add(public_id(record))
+                continue
+            if owner == HOUSES[legislator.house]:
+                records.append({**record, "_legislator_id": legislator.id})
 
         next_record = data.get("nextRecordPosition")
         if not next_record or not page_records:
@@ -180,6 +195,11 @@ def fetch_question_records(
         start_record = int(next_record)
         time.sleep(sleep_seconds)
 
+    if unresolved:
+        if pending is None:
+            raise ValueError("Review speechID=" + ",".join(sorted(unresolved)))
+        pending.update(unresolved)
+        return []
     return records
 
 
@@ -365,12 +385,18 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     load_dotenv()
-    legislators = fetch_supabase_legislators(None if args.names else args.limit, args.names)
+    roster = fetch_supabase_legislators(None, None)
+    from collections import Counter
+    counts = Counter(normalize_name(person.name_kanji) for person in roster)
+    namesakes = {name for name, count in counts.items() if count > 1}
+    legislators = ([person for person in roster if person.name_kanji in args.names]
+                   if args.names else roster[:args.limit or None])
     if not legislators:
         print("No legislators found.", file=sys.stderr)
         return 1
 
     all_records: list[dict[str, Any]] = []
+    pending = set()
     for index, legislator in enumerate(legislators):
         records = fetch_question_records(
             legislator,
@@ -378,6 +404,8 @@ def main() -> int:
             page_size=args.page_size,
             max_pages=args.max_pages,
             sleep_seconds=args.sleep,
+            namesakes=namesakes,
+            pending=pending,
         )
         all_records.extend(records)
         print(f"{legislator.name_kanji}: question_candidate_speeches={len(records)}")
@@ -385,8 +413,12 @@ def main() -> int:
             time.sleep(args.sleep)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(build_sql(all_records, from_date=args.from_date), encoding="utf-8")
+    notices = "".join(f"-- Review speechID={sid}\n" for sid in sorted(pending))
+    args.out.write_text(notices + build_sql(all_records, from_date=args.from_date), encoding="utf-8")
     print(f"sql={args.out}")
+    if pending:
+        print(notices)
+        return 2
     return 0
 
 
