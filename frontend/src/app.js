@@ -753,9 +753,9 @@ function districtKind(item) {
 function careerContent(item) {
   const groups = careerGroups(item.career_summary);
   if (!groups.length) {
-    return `<p class="detail-note">公式プロフィールから経歴を取得でき次第、ここに表示します。</p>${sourceNote(item)}`;
+    return `<p class="detail-note">公式プロフィールから経歴を取得でき次第、ここに表示します。</p>`;
   }
-  return groups.map(careerGroup).join("") + sourceNote(item);
+  return groups.map(careerGroup).join("");
 }
 
 function careerGroup({ label, items, events }) {
@@ -772,16 +772,6 @@ function careerGroup({ label, items, events }) {
           : ""
       }
     </div>
-  `;
-}
-
-function sourceNote(item) {
-  const url = item.career_source_url || item.profile_source_url;
-  const label = sourceLabel(item.profile_source_type, item.house);
-  return `
-    <p class="detail-note career-source">
-      出典: ${url ? `<a class="inline-link" href="${escapeHtml(url)}" target="_blank" rel="noreferrer">${label}</a>` : label}（確認日 ${escapeHtml(item.profile_source_checked_at || "未取得")}）
-    </p>
   `;
 }
 
@@ -1720,13 +1710,6 @@ function getAgeRange(item) {
   }
   const age = ageOnDate(birth, today);
   return { min: age, max: age };
-}
-
-function sourceLabel(sourceType, house) {
-  if (sourceType === "diet_official") return `${houseLabel(house)}公式サイト`;
-  if (sourceType === "party_official") return "政党公式サイト";
-  if (sourceType === "personal_official") return "本人公式サイト";
-  return "出典未取得";
 }
 
 function options(values, activeValue) {
