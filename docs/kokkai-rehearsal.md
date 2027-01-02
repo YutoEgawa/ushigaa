@@ -60,6 +60,24 @@ where not exists (select from kokkai_frozen.progress p where p.bucket=i) order b
 
 ### 中断と応答不明
 
+**会議録の取り込み（手動・月次共通）**
+
+- 読み取りは一時的な障害時に最大4回試す。会議保存と更新記録は各1回だけ送る。エラーや応答不明なら会議IDまたは「更新記録」を表示して異常終了する。会議で止まれば次の会議や更新記録には進まない。更新記録で止まれば全会議の応答は受領済み。いずれも失敗を記す追加の送信はしない。発言者の判定保留による error は全会議の処理後に記録する別の状態。
+- 取り込みは running を書かない。ジョブの終了を確認し、別接続で時間制限付きの次の読み取りを数秒空けて2回行う。待機中のロックも数える。DBの自動整理でも0以外になることがあるため、時間を空けて再確認する。0以外や状態不明なら再開せず、処理元と終了状況を調べて報告する。接続終了でロックは解放される。強制終了や残存する古い running 記録の修正は自動で行わず、対象と根拠を確認して別承認を得る。
+
+```sql
+select count(distinct pid) as running from pg_locks
+where database = (select oid from pg_database where datname = current_database())
+  and pid <> pg_backend_pid() and mode <> 'AccessShareLock'
+  and relation in ('public.kokkai_meetings'::regclass, 'public.kokkai_speeches'::regclass,
+                   'public.kokkai_question_group_meta'::regclass,
+                   'public.kokkai_legislator_import_status'::regclass);
+```
+
+停止した会議を含め、会議ID・発言IDと本文・質疑の発言順・更新記録の日時と件数を送信予定分と照合する。応答がなくても保存済みの可能性がある。同一内容なら保存済みの会議は変わらないが、再取得時の公式記録や議員一覧、更新記録の時刻は変わり得る。差分と原因を確認し、再実行は別承認を得る。再実行時は必ず初回と同じ開始日を明示する。今回の取り込みは初回も再実行も `--from-date 2026-01-01` を必ず指定する。
+
+**表の切り替え作業**
+
 エラー時は止めて本人に報告する。特に `current transaction is aborted` なら `ROLLBACK;` だけを送り、元の接続が終了したか別途確認する。別接続の取り消しでは元の処理を取り消せない。**無応答を失敗とみなさない。** 接続が切れても処理が確定することがある。旧表削除のレビュー試験でも確認された。次の読み取りを別接続で数秒空けて2回行い、両方とも `running` が0なら対象の処理は動いていないとみなす。その後、状態の表と照合の記録で結果を判定する。ロックの有無だけで成功・失敗を決めない。0以外、確認エラー、状態不明なら先に進まない。
 
 ```sql

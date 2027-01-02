@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 if __package__:
     from .kokkai_identity import ReviewRequired, identify, public_id
@@ -118,18 +118,29 @@ def failure_kind(exc):
     return type(exc).__name__
 
 
+class RejectDatabaseRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never forward credentials or turn a database POST into a GET.
+        return None
+
+
+database_open = build_opener(RejectDatabaseRedirects).open
+
+
 def request_json(request, timeout, *, database=False):
-    for attempt in range(1, 5):
+    send = database_open if database else urlopen
+    attempts = 4 if request.get_method() == "GET" else 1
+    for attempt in range(1, attempts + 1):
         try:
-            with urlopen(request, timeout=timeout) as response:
+            with send(request, timeout=timeout) as response:
                 body = response.read()
                 return json.loads(body) if body else []
         except HTTPError as exc:
-            if not 500 <= exc.code < 600 or attempt == 4:
+            if not 500 <= exc.code < 600 or attempt == attempts:
                 raise
             reason = f"HTTP {exc.code}"
         except (OSError, http.client.IncompleteRead) as exc:
-            if attempt == 4:
+            if attempt == attempts:
                 raise
             reason = failure_kind(exc)
         print(f"retry {'database' if database else 'official'} attempt={attempt} {reason}", flush=True)
@@ -201,7 +212,13 @@ class SupabaseRest:
                 "Prefer": f"resolution={resolution},return=representation",
             },
         )
-        return request_json(request, 60, database=True)
+        result = request_json(request, 60, database=True)
+        if resolution == "merge-duplicates" and (
+            not isinstance(result, list) or len(result) != len(rows)
+            or {row[on_conflict] for row in result} != {row[on_conflict] for row in rows}
+        ):
+            raise InvalidImport("invalid status response")
+        return result
 
 
 def parse_date(value: str) -> date:
@@ -356,7 +373,11 @@ def import_delta(client, legislators, from_date, until, sleep_seconds, dry_run):
                                       if member_id in unresolved else None), updated_at=now)
                   for member_id, (speech_count, group_count) in counts.items()]
         print("stage=save status batch=1", flush=True)
-        client.post("kokkai_legislator_import_status", status, "legislator_id", resolution="merge-duplicates")
+        try:
+            client.post("kokkai_legislator_import_status", status, "legislator_id", resolution="merge-duplicates")
+        except Exception:
+            print("更新記録で停止。保存の成否は不明です。再送せず照合してください。", flush=True)
+            raise
     return {"mode": "delta", "from_date": from_date, "until": until, "dry_run": dry_run,
             "meetings": len(meetings), "speeches_prepared": len(records), "groups_prepared": len(groups),
             "error_count": len(unresolved), "review_speech_ids": sorted({sid for ids in unresolved.values() for sid in ids}),
@@ -449,8 +470,14 @@ def import_records(client: SupabaseRest, records: list[dict[str, Any]]) -> tuple
                 "speech": clean(record.get("speech")),
             }
         )
-    for bundle in bundles.values():
-        client.save_changed("meeting_bundle", [bundle])
+    for issue_id, bundle in bundles.items():
+        safe_id = issue_id if re.fullmatch(r"[A-Za-z0-9_-]+", issue_id) else "invalid"
+        print(f"issue={safe_id}", flush=True)
+        try:
+            client.save_changed("meeting_bundle", [bundle])
+        except Exception:
+            print(f"会議 {safe_id} で停止。保存の成否は不明です。再送せず照合してください。", flush=True)
+            raise
     return len(bundles), len(records), len(groups)
 
 
