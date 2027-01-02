@@ -261,6 +261,11 @@ def build_sql(records: list[dict[str, Any]], *, from_date: str) -> str:
         f"""-- Generated at {datetime.now(timezone.utc).isoformat()}
 -- from_date={from_date}
 -- question_candidate_speeches={len(speech_rows)}
+begin;
+lock table public.kokkai_question_group_meta in row exclusive mode;
+do $$ begin
+  if to_regnamespace('kokkai_frozen') is not null then raise exception 'Imports frozen'; end if;
+end $$;
 """
     ]
     for chunk in chunks(meeting_rows):
@@ -280,7 +285,12 @@ on conflict (source_issue_id) do update set
   name_of_meeting = excluded.name_of_meeting,
   meeting_topic = excluded.meeting_topic,
   date = excluded.date,
-  updated_at = now();
+  updated_at = now()
+where (kokkai_meetings.name_of_house,
+       kokkai_meetings.name_of_meeting,
+       kokkai_meetings.meeting_topic,
+       kokkai_meetings.date)
+  is distinct from (excluded.name_of_house, excluded.name_of_meeting, excluded.meeting_topic, excluded.date);
 """
         )
     for chunk in chunks(speech_rows):
@@ -301,7 +311,7 @@ select
   m.id,
   v.source_speech_id,
   v.source_issue_id,
-  v.speech_order,
+  v.speech_order::integer,
   v.speaker,
   v.speaker_position,
   v.speech
@@ -326,21 +336,30 @@ on conflict (source_speech_id) do update set
   speaker = excluded.speaker,
   speaker_position = excluded.speaker_position,
   speech = excluded.speech,
-  updated_at = now();
+  updated_at = now()
+where (kokkai_speeches.legislator_id,
+       kokkai_speeches.meeting_id,
+       kokkai_speeches.source_issue_id,
+       kokkai_speeches.speech_order,
+       kokkai_speeches.speaker,
+       kokkai_speeches.speaker_position,
+       kokkai_speeches.speech)
+  is distinct from (excluded.legislator_id, excluded.meeting_id, excluded.source_issue_id, excluded.speech_order, excluded.speaker, excluded.speaker_position, excluded.speech);
 """
         )
-    parts.append(group_sync_sql())
+    parts.append(group_sync_sql(speech_rows))
+    parts.append("commit;")
     return "\n".join(parts)
 
 
-def group_sync_sql() -> str:
-    return """
-insert into public.kokkai_question_groups (
+def group_sync_sql(speech_rows) -> str:
+    affected = sorted({(row[0], row[2], row[4]) for row in speech_rows})
+    return f"""
+insert into public.kokkai_question_group_meta (
   legislator_id,
   meeting_id,
   speaker,
   speech_count,
-  speech,
   source_issue_ids,
   source_speech_ids,
   first_speech_order,
@@ -351,22 +370,30 @@ select
   s.meeting_id,
   s.speaker,
   count(*)::integer as speech_count,
-  string_agg(s.speech, E'\\n\\n' order by s.speech_order nulls last, s.source_speech_id) as speech,
   array_agg(distinct s.source_issue_id) as source_issue_ids,
   array_agg(s.source_speech_id order by s.speech_order nulls last, s.source_speech_id) as source_speech_ids,
   min(s.speech_order) as first_speech_order,
   max(s.speech_order) as last_speech_order
 from public.kokkai_speeches s
+join (values
+{values_list(affected)}
+) as a(member, issue, speaker)
+  on s.legislator_id = a.member::uuid and s.source_issue_id = a.issue and s.speaker = a.speaker
 where s.speaker_position is null
 group by s.legislator_id, s.meeting_id, s.speaker
 on conflict (legislator_id, meeting_id, speaker) do update set
   speech_count = excluded.speech_count,
-  speech = excluded.speech,
   source_issue_ids = excluded.source_issue_ids,
   source_speech_ids = excluded.source_speech_ids,
   first_speech_order = excluded.first_speech_order,
   last_speech_order = excluded.last_speech_order,
-  updated_at = now();
+  updated_at = now()
+where (kokkai_question_group_meta.speech_count,
+       kokkai_question_group_meta.source_issue_ids,
+       kokkai_question_group_meta.source_speech_ids,
+       kokkai_question_group_meta.first_speech_order,
+       kokkai_question_group_meta.last_speech_order)
+  is distinct from (excluded.speech_count, excluded.source_issue_ids, excluded.source_speech_ids, excluded.first_speech_order, excluded.last_speech_order);
 """
 
 

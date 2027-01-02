@@ -1,3 +1,4 @@
+-- Initial schema only. Never rerun once the staged migration has started.
 -- Stores only question-candidate Diet speeches for Ushigaa.
 -- Source IDs from kokkai.ndl.go.jp are kept separate from Supabase UUIDs.
 
