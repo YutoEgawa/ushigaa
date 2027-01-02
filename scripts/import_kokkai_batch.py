@@ -102,7 +102,12 @@ def failure_kind(exc):
     if isinstance(exc, HTTPError):
         code = ""
         try:
-            value = json.loads(exc.read(4096)).get("code")
+            payload = json.loads(exc.read(4096))
+            value = payload.get("code")
+            match = re.fullmatch(r"Review speech reassignment: ([0-9]{5}[A-Z0-9]{16}_[0-9]+)",
+                                 payload.get("message") or "")
+            if value == "P0001" and match:
+                return f"Review speech reassignment: {match[1]}"
             if isinstance(value, str) and re.fullmatch(r"PGRST[0-9]{3}|[0-9A-Z]{5}", value):
                 code = f" code={value}"
         except Exception:
@@ -164,6 +169,18 @@ class SupabaseRest:
     def get(self, path: str, params: dict[str, str]) -> list[dict[str, Any]]:
         request = Request(f"{self.url}/rest/v1/{path}?{urlencode(params)}", headers=self.read_headers)
         return request_json(request, 30, database=True)
+
+    def save_changed(self, target: str, rows: list[dict[str, Any]]) -> None:
+        request = Request(
+            f"{self.url}/rest/v1/rpc/save_kokkai_delta",
+            method="POST",
+            data=json.dumps({"target": target, "batch": rows}, ensure_ascii=False).encode("utf-8"),
+            headers=self.write_headers,
+        )
+        changed = request_json(request, 60, database=True)
+        if type(changed) is not int or not 0 <= changed <= len(rows):
+            raise InvalidImport("invalid save result")
+        print(f"stage=saved table={target} changed={changed} submitted={len(rows)}", flush=True)
 
     def post(
         self,
@@ -364,18 +381,15 @@ def build_question_groups(records: list[dict[str, Any]], meeting_map: dict[str, 
                 "speaker": speaker,
                 "speeches": [],
                 "source_issue_ids": [],
-                "source_speech_ids": [],
                 "orders": [],
             },
         )
         speech_id = clean(record.get("speechID"))
         order = record.get("speechOrder")
         speech_order = int(order) if str(order or "").isdigit() else None
-        group["speeches"].append((speech_order, speech_id, clean(record.get("speech"))))
+        group["speeches"].append((speech_order, speech_id))
         if issue_id and issue_id not in group["source_issue_ids"]:
             group["source_issue_ids"].append(issue_id)
-        if speech_id:
-            group["source_speech_ids"].append(speech_id)
         if speech_order is not None:
             group["orders"].append(speech_order)
 
@@ -389,9 +403,8 @@ def build_question_groups(records: list[dict[str, Any]], meeting_map: dict[str, 
                 "meeting_id": group["meeting_id"],
                 "speaker": group["speaker"],
                 "speech_count": len(speeches),
-                "speech": "\n\n".join(speech for _, _, speech in speeches if speech),
                 "source_issue_ids": group["source_issue_ids"],
-                "source_speech_ids": [speech_id for _, speech_id, _ in speeches if speech_id],
+                "source_speech_ids": [speech_id for _, speech_id in speeches if speech_id],
                 "first_speech_order": min(orders) if orders else None,
                 "last_speech_order": max(orders) if orders else None,
             }
@@ -413,46 +426,21 @@ def import_records(client: SupabaseRest, records: list[dict[str, Any]]) -> tuple
                 "date": clean(record.get("date")),
             }
 
-    meetings = list(meetings_by_issue.values())
-    for index in range(0, len(meetings), 100):
-        print(f"stage=save meetings batch={index // 100 + 1}", flush=True)
-        client.post(
-            "kokkai_meetings",
-            meetings[index : index + 100],
-            "source_issue_id",
-            resolution="merge-duplicates",
-        )
-
-    meeting_map: dict[str, str] = {}
-    issue_ids = list(meetings_by_issue)
-    for index in range(0, len(issue_ids), 80):
-        print(f"stage=lookup meetings batch={index // 80 + 1}", flush=True)
-        batch = issue_ids[index : index + 80]
-        rows = client.get(
-            "kokkai_meetings",
-            {
-                "select": "id,source_issue_id",
-                "source_issue_id": "in.(" + ",".join(f'"{value}"' for value in batch) + ")",
-                "limit": "1000",
-            },
-        )
-        meeting_map.update({row["source_issue_id"]: row["id"] for row in rows})
-
-    if set(meeting_map) != set(issue_ids):
-        raise InvalidImport("incomplete meeting map")
-    groups = build_question_groups(records, meeting_map)
-    speeches = []
+    # Use source IDs until PostgreSQL resolves the UUID inside the transaction.
+    bundles = {key: {"meeting": row, "speeches": [], "groups": []}
+               for key, row in meetings_by_issue.items()}
+    groups = build_question_groups(records, {key: key for key in bundles})
+    for group in groups:
+        bundles[group.pop("meeting_id")]["groups"].append(group)
     for record in records:
         issue_id = clean(record.get("issueID"))
         speech_id = clean(record.get("speechID"))
-        meeting_id = meeting_map.get(issue_id)
-        if not issue_id or not speech_id or not meeting_id:
-            continue
+        if issue_id not in bundles or not speech_id or not clean(record.get("speaker")):
+            raise InvalidImport("incomplete meeting")
         order = record.get("speechOrder")
-        speeches.append(
+        bundles[issue_id]["speeches"].append(
             {
                 "legislator_id": record["_legislator_id"],
-                "meeting_id": meeting_id,
                 "source_speech_id": speech_id,
                 "source_issue_id": issue_id,
                 "speech_order": int(order) if str(order or "").isdigit() else None,
@@ -461,23 +449,9 @@ def import_records(client: SupabaseRest, records: list[dict[str, Any]]) -> tuple
                 "speech": clean(record.get("speech")),
             }
         )
-    for index in range(0, len(speeches), 50):
-        print(f"stage=save speeches batch={index // 50 + 1}", flush=True)
-        client.post(
-            "kokkai_speeches",
-            speeches[index : index + 50],
-            "source_speech_id",
-            resolution="merge-duplicates",
-        )
-    for index in range(0, len(groups), 50):
-        print(f"stage=save groups batch={index // 50 + 1}", flush=True)
-        client.post(
-            "kokkai_question_groups",
-            groups[index : index + 50],
-            "legislator_id,meeting_id,speaker",
-            resolution="merge-duplicates",
-        )
-    return len(meetings), len(speeches), len(groups)
+    for bundle in bundles.values():
+        client.save_changed("meeting_bundle", [bundle])
+    return len(bundles), len(records), len(groups)
 
 
 def dedupe_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -518,11 +492,13 @@ def main() -> int:
     start = latest_import_from_date(client, args.lookback_days, today)
     if args.from_date:
         requested = parse_date(args.from_date)
-        if requested > parse_date(start):
+        allowed = (latest_import_from_date(client, DEFAULT_LOOKBACK, today)
+                   if args.lookback_days < DEFAULT_LOOKBACK else start)
+        if requested > parse_date(allowed):
             if not args.dry_run:
                 raise InvalidImport("cannot skip unprocessed dates")
             print(f"::warning::試算のみ。指定した開始日では書き込めません。"
-                  f"未処理分を含めるには {start} 以前を指定してください。", flush=True)
+                  f"未処理分を含めるには {allowed} 以前を指定してください。", flush=True)
         start = requested.isoformat()
     print("stage=roster", flush=True)
     legislators = active_legislators(client, args.limit or None)

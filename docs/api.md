@@ -80,8 +80,8 @@ Stored speeches are individual National Diet API speech records where:
 - normalized `speaker` exactly matches the Supabase legislator name
 - `speakerPosition` is `null`
 
-Those records are materialized into `kokkai_question_groups` by `date + name_of_meeting + speaker`.
-The API reads that group table so future topic and tone classifications can attach to a stable group id.
+After the compact group migration, `kokkai_question_group_meta` stores stable group IDs and ordered speech IDs per legislator, meeting and speaker.
+The read-only `kokkai_question_groups` view reconstructs the original text with two newlines between speeches. Date and meeting ties use ascending group ID.
 
 Response:
 

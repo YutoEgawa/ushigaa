@@ -45,6 +45,7 @@ def test_meetings_throttle_and_read_only(monkeypatch):
         }
     sleep.assert_called_once_with(5)
     client.post.assert_not_called()
+    client.save_changed.assert_not_called()
 
 
 @pytest.mark.parametrize("page", [
@@ -57,17 +58,19 @@ def test_incomplete_response_never_writes(monkeypatch, page):
     with pytest.raises((KeyError, ValueError)):
         batch.import_delta(client, MEMBERS, DAY, DAY, 5, False)
     client.post.assert_not_called()
+    client.save_changed.assert_not_called()
 
 
 def test_no_success_marker_if_save_fails(monkeypatch):
     monkeypatch.setattr(batch, "fetch_json", lambda url: dict(numberOfRecords=1, meetingRecord=[meeting()]))
     client = Mock()
     client.get.return_value = [{"id": "meeting", "source_issue_id": "a"}]
-    client.post.side_effect = [[], [], RuntimeError("failed")]
+    client.save_changed.side_effect = RuntimeError("failed")
     with pytest.raises(RuntimeError):
         batch.import_delta(client, MEMBERS, DAY, DAY, 5, False)
-    assert [call.args[0] for call in client.post.call_args_list] == [
-        "kokkai_meetings", "kokkai_speeches", "kokkai_question_groups"]
+    client.save_changed.assert_called_once()
+    assert client.save_changed.call_args.args[0] == "meeting_bundle"
+    client.post.assert_not_called()
 
 
 def test_zero_meetings_is_valid(monkeypatch):
@@ -139,8 +142,9 @@ def test_saved_counts_only_after_all_writes(monkeypatch):
     client = Mock()
     client.get.return_value = [{"id": "meeting", "source_issue_id": "a"}]
     batch.import_delta(client, MEMBERS, DAY, DAY, 5, False)
-    assert [call.args[0] for call in client.post.call_args_list] == [
-        "kokkai_meetings", "kokkai_speeches", "kokkai_question_groups", "kokkai_legislator_import_status"]
+    client.save_changed.assert_called_once()
+    assert client.save_changed.call_args.args[0] == "meeting_bundle"
+    assert client.post.call_args.args[0] == "kokkai_legislator_import_status"
     assert [row["speech_count"] for row in client.post.call_args.args[1]] == [0, 1]
 
 
@@ -151,6 +155,7 @@ def test_unexpected_empty_range_fails(monkeypatch):
     with pytest.raises(batch.InvalidImport, match="populated range"):
         batch.import_delta(client, MEMBERS, DAY, DAY, 5, False)
     client.post.assert_not_called()
+    client.save_changed.assert_not_called()
 
 
 def make_client(monkeypatch):
@@ -194,6 +199,16 @@ def test_errors_are_bounded_and_redacted(monkeypatch):
     assert batch.failure_kind(ValueError("private")) == "ValueError"
 
 
+@pytest.mark.parametrize("suffix", ["", " private"])
+def test_reassignment_logs_only_public_id(suffix):
+    import json
+
+    message = "Review speech reassignment: 121114319X00320230309_005"
+    body = json.dumps({"code": "P0001", "message": message + suffix, "details": "private"})
+    error = HTTPError("private", 400, "private", {}, BytesIO(body.encode()))
+    assert batch.failure_kind(error) == ("HTTP 400 code=P0001" if suffix else message)
+
+
 def test_cli_dry_run_is_read_only(monkeypatch):
     client = Mock()
     client.get.side_effect = [[], MEMBERS]
@@ -208,6 +223,7 @@ def test_cli_dry_run_is_read_only(monkeypatch):
     report = batch.json.loads(output.call_args.args[0])
     assert report["dry_run"] and report["mode"] == "delta"
     client.post.assert_not_called()
+    client.save_changed.assert_not_called()
 
 
 @pytest.mark.parametrize("args", [["--limit", "2"], ["--lookback-days", "14"], ["--limit", "-1"]])
@@ -325,7 +341,7 @@ def test_start_date_write_guard(monkeypatch, capsys, has_marker, days_late, dry_
     client.get.return_value = [marker] if has_marker else []
     allowed = date(2026, 1, 28) if has_marker else date(2023, 1, 1)
     requested = str(allowed + timedelta(days=days_late))
-    monkeypatch.setattr("sys.argv", ["import", "--from-date", requested] + (["--dry-run"] if dry_run else []))
+    monkeypatch.setattr("sys.argv", ["import", "--from-date", requested] + (["--dry-run", "--lookback-days", "14"] if dry_run else []))
     monkeypatch.setattr(batch, "load_dotenv", Mock())
     monkeypatch.setattr(batch, "SupabaseRest", lambda: client)
     monkeypatch.setattr(batch, "active_legislators", Mock(return_value=MEMBERS))
@@ -346,3 +362,120 @@ def test_start_date_write_guard(monkeypatch, capsys, has_marker, days_late, dry_
         if days_late:
             assert str(allowed) in output
     client.post.assert_not_called()
+    client.save_changed.assert_not_called()
+
+
+def test_only_ids_in_group_and_stable_order():
+    common = dict(issueID="a", speaker="A", _legislator_id="l", speech="本文")
+    records = [dict(common, speechOrder=n, speechID=k) for n, k in
+               [(None, "d"), (2, "c"), (1, "a"), (2, "b")]]
+    group, = batch.build_question_groups(records, {"a": "m"})
+    assert "speech" not in group
+    assert group["source_speech_ids"] == ["a", "b", "c", "d"]
+    assert group["speech_count"] == 4
+
+
+@pytest.mark.parametrize("changed", [0, 1, 2, None, True, []])
+def test_delta_rpc(monkeypatch, changed):
+    import json
+
+    client = object.__new__(batch.SupabaseRest)
+    client.url, client.key = "https://example.invalid", "test"
+    request = Mock(return_value=changed)
+    monkeypatch.setattr(batch, "request_json", request)
+    rows = [{"source_issue_id": "a"}]
+    if type(changed) is int and changed in (0, 1):
+        client.save_changed("kokkai_meetings", rows)
+    else:
+        with pytest.raises(batch.InvalidImport):
+            client.save_changed("kokkai_meetings", rows)
+    sent = request.call_args.args[0]
+    assert sent.full_url.endswith("/rpc/save_kokkai_delta")
+    assert json.loads(sent.data) == {"target": "kokkai_meetings", "batch": rows}
+
+
+def test_sql_generator_scopes_group_changes():
+    from scripts.build_kokkai_speech_import_sql import build_sql
+
+    item = meeting()
+    sql = build_sql([{**item, **item["speechRecord"][0], "_legislator_id": "l"}], from_date=DAY)
+    assert "insert into public.kokkai_question_group_meta" in sql
+    assert "string_agg" not in sql
+    assert sql.count("is distinct from") == 3
+    assert "as a(member, issue, speaker)" in sql
+    assert sql.strip().endswith("commit;")
+    check_sql_delimiters(sql)
+
+
+def check_sql_delimiters(sql):
+    import re
+
+    assert not re.search(r"(?<!\$)\$(?!\$)", sql)
+    assert sql.count("$$") >= 2 and sql.count("$$") % 2 == 0
+
+
+@pytest.mark.parametrize("name", [
+    "prepare_kokkai_groups", "verify_kokkai_groups", "switch_kokkai_groups",
+    "cancel_kokkai_groups", "revert_kokkai_groups", "finalize_kokkai_groups",
+])
+def test_kokkai_sql_delimiters(name):
+    from pathlib import Path
+
+    sql = (Path(__file__).resolve().parents[2] / "data" / f"{name}.sql").read_text()
+    if "$" in sql or name.startswith(("prepare_", "finalize_")):
+        check_sql_delimiters(sql)
+    assert "set local statement_timeout" in sql and "set local lock_timeout = '2s'" in sql
+    assert sql.rstrip().endswith("commit;")
+    if name.startswith(("cancel_", "revert_", "switch_", "finalize_")):
+        assert "full join" not in sql.lower()
+    if name.startswith("finalize_"):
+        assert sql.count("'not-approved'") == 1
+        assert "check_stage(true,true)" in sql
+
+
+def test_all_buckets_once():
+    from scripts.rehearse_kokkai import bucket_sql
+
+    for i in range(0, 256, 4):
+        assert f"verify_range({i},4)" in bucket_sql(i, 4)
+    assert "verify_range(255,1)" in bucket_sql(255, 1)
+    for pair in [(-1, 1), (0, 0), (0, 5), (254, 3), (256, 1)]:
+        with pytest.raises(ValueError):
+            bucket_sql(*pair)
+
+
+def test_rehearsal_detects_body_and_order_changes(monkeypatch):
+    import json
+    from scripts import rehearse_kokkai as rehearsal
+
+    row = dict(id="a", legislator_id="l", date=DAY, name_of_meeting="本会議",
+               speaker="A", speech_count=2, source_speech_ids=["1", "2"],
+               source_issue_ids=["a"], speech="本文一\\n\\n本文二")
+    monkeypatch.setattr(rehearsal, "execute", lambda query, **kw:
+                        b"" if query == rehearsal.RANK else json.dumps(row).encode())
+    baseline = rehearsal.snapshot()
+    row["source_speech_ids"].reverse()
+    assert rehearsal.snapshot()[1] != baseline[1]
+    row["source_speech_ids"].reverse()
+    row["speech"] += "追加"
+    assert rehearsal.snapshot()[1] != baseline[1]
+
+
+def test_one_transaction_per_meeting(monkeypatch):
+    page = dict(numberOfRecords=2, meetingRecord=[meeting(), meeting("b")])
+    monkeypatch.setattr(batch, "fetch_json", lambda url: page)
+    client = Mock()
+    client.save_changed.side_effect = [None, RuntimeError("second meeting failed")]
+    with pytest.raises(RuntimeError):
+        batch.import_delta(client, MEMBERS, DAY, DAY, 5, False)
+    client.post.assert_not_called()
+    for issue, call in zip(("a", "b"), client.save_changed.call_args_list, strict=True):
+        target, (bundle,) = call.args
+        assert target == "meeting_bundle"
+        assert bundle["meeting"]["source_issue_id"] == issue
+        speech, = bundle["speeches"]
+        group, = bundle["groups"]
+        assert speech["source_issue_id"] == issue
+        assert group["source_speech_ids"] == [speech["source_speech_id"]]
+        assert "meeting_id" not in speech and "meeting_id" not in group
+        assert "speech" not in group
