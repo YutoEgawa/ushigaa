@@ -164,17 +164,16 @@ def make_client(monkeypatch):
     return batch.SupabaseRest()
 
 
-@pytest.mark.parametrize("method", ["get", "post"])
-def test_connection_and_server_errors_are_retried(monkeypatch, method, capsys):
+def test_read_connection_and_server_errors_are_retried(monkeypatch, capsys):
     client = make_client(monkeypatch)
     response = MagicMock()
     response.__enter__.return_value.read.return_value = b'[{"ok": true}]'
     errors = [URLError(ConnectionResetError("private")), HTTPError("private", 503, "private", {}, None)]
     request = Mock(side_effect=[*errors, response])
-    monkeypatch.setattr(batch, "urlopen", request)
+    monkeypatch.setattr(batch, "database_open", request)
     sleep = Mock()
     monkeypatch.setattr(batch.time, "sleep", sleep)
-    rows = client.get("table", {}) if method == "get" else client.post("table", [{"id": 1}], "id")
+    rows = client.get("table", {})
     assert rows == [{"ok": True}]
     assert [call.args[0] for call in sleep.call_args_list] == [5, 10]
     assert "private" not in capsys.readouterr().out
@@ -184,7 +183,7 @@ def test_errors_are_bounded_and_redacted(monkeypatch):
     client = make_client(monkeypatch)
     error = HTTPError("private", 403, "private", {}, BytesIO(b'{"code":"42501","message":"private"}'))
     request = Mock(side_effect=error)
-    monkeypatch.setattr(batch, "urlopen", request)
+    monkeypatch.setattr(batch, "database_open", request)
     with pytest.raises(HTTPError) as exc:
         client.get("table", {})
     assert batch.failure_kind(exc.value) == "HTTP 403 code=42501"
@@ -479,3 +478,89 @@ def test_one_transaction_per_meeting(monkeypatch):
         assert group["source_speech_ids"] == [speech["source_speech_id"]]
         assert "meeting_id" not in speech and "meeting_id" not in group
         assert "speech" not in group
+
+
+@pytest.mark.parametrize("stage", ["meeting", "status"])
+@pytest.mark.parametrize("failure", ["503", "timeout", "incomplete", "empty"])
+def test_uncertain_write_stops_once(monkeypatch, capsys, stage, failure):
+    client = make_client(monkeypatch)
+    monkeypatch.setattr(batch, "fetch_json", lambda url: dict(
+        numberOfRecords=3, meetingRecord=[meeting(i) for i in ("a", "b", "c")]))
+    ok = MagicMock()
+    ok.__enter__.return_value.read.return_value = b"1"
+    broken = MagicMock()
+    broken.__enter__.return_value.read.side_effect = batch.http.client.IncompleteRead(b"private")
+    empty = MagicMock()
+    empty.__enter__.return_value.read.return_value = b""
+    error = {"503": HTTPError("private", 503, "private", {}, None),
+             "timeout": TimeoutError("private"), "incomplete": broken, "empty": empty}[failure]
+    before = 1 if stage == "meeting" else 3
+    send = Mock(side_effect=[ok] * before + [error])
+    monkeypatch.setattr(batch, "database_open", send)
+    sleep = Mock()
+    monkeypatch.setattr(batch.time, "sleep", sleep)
+    with pytest.raises((HTTPError, TimeoutError, batch.http.client.IncompleteRead, batch.InvalidImport)):
+        batch.import_delta(client, MEMBERS, DAY, DAY, 5, False)
+    assert send.call_count == before + 1
+    sleep.assert_not_called()
+    output = capsys.readouterr().out
+    assert ("会議 b で停止" if stage == "meeting" else "更新記録で停止") in output
+    assert "保存の成否は不明" in output and "private" not in output
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_database_redirect_never_reaches_destination(monkeypatch, code):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.command, self.path))
+            if self.path == "/destination":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"1")
+                return
+            self.send_response(code)
+            self.send_header("Location", "/destination")
+            self.end_headers()
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    client = make_client(monkeypatch)
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        client.url = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            with pytest.raises(HTTPError) as write:
+                client.save_changed("meeting_bundle", [{}])
+            with pytest.raises(HTTPError) as read:
+                client.get("table", {})
+            assert write.value.code == read.value.code == code
+            assert requests == [("POST", "/rest/v1/rpc/save_kokkai_delta"), ("GET", "/rest/v1/table?")]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_meeting_id_flushed_before_send(monkeypatch):
+    client = Mock()
+    output = Mock()
+    monkeypatch.setattr(batch, "print", output, raising=False)
+
+    def interrupt(target, rows):
+        output.assert_called_with("issue=a", flush=True)
+        raise KeyboardInterrupt
+
+    client.save_changed.side_effect = interrupt
+    record = dict(meeting()["speechRecord"][0], issueID="a", _legislator_id="h")
+    with pytest.raises(KeyboardInterrupt):
+        batch.import_records(client, [record])
+    client.save_changed.assert_called_once()
